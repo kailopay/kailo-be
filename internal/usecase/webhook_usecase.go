@@ -152,12 +152,12 @@ func (s *WebhookUsecase) Register(ctx context.Context, ownerID, rawURL string, e
 	if err != nil {
 		return "", "", fmt.Errorf("generating endpoint id: %w", err)
 	}
-	secretReference := hashValue([]byte("kailopay-webhooks"), secret)
-	if s.secretProtector != nil {
-		secretReference, err = s.secretProtector.Protect(secret)
-		if err != nil {
-			return "", "", fmt.Errorf("protecting webhook secret: %w", err)
-		}
+	if s.secretProtector == nil {
+		return "", "", errors.New("webhook secret protector is required")
+	}
+	secretReference, err := s.secretProtector.Protect(secret)
+	if err != nil {
+		return "", "", fmt.Errorf("protecting webhook secret: %w", err)
 	}
 	storedID, err := s.repository.CreateEndpoint(ctx, WebhookEndpointRecord{
 		ID: id, OwnerUserID: ownerID, URL: rawURL, EventTypes: eventTypes, CreatedAt: s.now().UTC()}, secretReference)

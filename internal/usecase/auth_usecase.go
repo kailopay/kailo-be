@@ -474,7 +474,14 @@ func (s *AuthUsecase) LoginWithPassword(ctx context.Context, email, password str
 		return SessionResult{}, ErrEmailNotVerified
 	}
 	if rehash {
-		if updateErr := s.repository.UpdatePasswordHash(ctx, state.UserID, mustHashPassword(password), now); updateErr != nil {
+		newHash, hashErr := hashPassword(password)
+		if hashErr != nil || strings.TrimSpace(newHash) == "" {
+			if hashErr == nil {
+				hashErr = errors.New("empty password hash")
+			}
+			return SessionResult{}, fmt.Errorf("refreshing password hash: %w", hashErr)
+		}
+		if updateErr := s.repository.UpdatePasswordHash(ctx, state.UserID, newHash, now); updateErr != nil {
 			return SessionResult{}, fmt.Errorf("refreshing password hash: %w", updateErr)
 		}
 	}
@@ -844,14 +851,6 @@ func hashPassword(password string) (string, error) {
 		base64.RawStdEncoding.EncodeToString(key)), nil
 }
 
-func mustHashPassword(password string) string {
-	encoded, err := hashPassword(password)
-	if err != nil {
-		return ""
-	}
-	return encoded
-}
-
 // verifyPassword checks a password against an encoded Argon2id hash using
 // the parameters stored in the hash. rehash reports whether the stored
 // parameters differ from the current policy and the hash should be rewritten.
@@ -861,36 +860,39 @@ func verifyPassword(encoded, password string) (match bool, rehash bool, err erro
 		return false, false, errors.New("unsupported password hash format")
 	}
 	version, err := strconv.Atoi(strings.TrimPrefix(parts[2], "v="))
-	if err != nil {
+	if err != nil || version != argon2.Version {
 		return false, false, errors.New("invalid password hash version")
 	}
 	params := strings.Split(parts[3], ",")
 	if len(params) != 3 {
 		return false, false, errors.New("invalid password hash parameters")
 	}
-	memory, err := strconv.Atoi(strings.TrimPrefix(params[0], "m="))
+	memory, err := strconv.ParseUint(strings.TrimPrefix(params[0], "m="), 10, 32)
 	if err != nil {
 		return false, false, errors.New("invalid password hash memory")
 	}
-	rounds, err := strconv.Atoi(strings.TrimPrefix(params[1], "t="))
+	rounds, err := strconv.ParseUint(strings.TrimPrefix(params[1], "t="), 10, 32)
 	if err != nil {
 		return false, false, errors.New("invalid password hash time")
 	}
-	threads, err := strconv.Atoi(strings.TrimPrefix(params[2], "p="))
+	threads, err := strconv.ParseUint(strings.TrimPrefix(params[2], "p="), 10, 8)
 	if err != nil {
 		return false, false, errors.New("invalid password hash threads")
 	}
+	if memory < 8*1024 || memory > 256*1024 || rounds < 1 || rounds > 10 || threads < 1 || threads > 4 {
+		return false, false, errors.New("password hash parameters out of bounds")
+	}
 	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
-	if err != nil {
+	if err != nil || len(salt) < 8 || len(salt) > 64 {
 		return false, false, errors.New("invalid password hash salt")
 	}
 	want, err := base64.RawStdEncoding.DecodeString(parts[5])
-	if err != nil {
+	if err != nil || len(want) < 16 || len(want) > 64 {
 		return false, false, errors.New("invalid password hash digest")
 	}
 	got := argon2.IDKey([]byte(password), salt, uint32(rounds), uint32(memory), uint8(threads), uint32(len(want)))
 	match = subtle.ConstantTimeCompare(got, want) == 1
-	rehash = match && (version != argon2.Version || memory != argonMemory || rounds != argonTime || threads != argonThreads)
+	rehash = match && (int(memory) != argonMemory || int(rounds) != argonTime || int(threads) != argonThreads)
 	return match, rehash, nil
 }
 
