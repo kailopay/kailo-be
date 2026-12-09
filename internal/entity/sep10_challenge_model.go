@@ -8,6 +8,7 @@ type SEP10Challenge struct {
 	ID            string    `gorm:"type:uuid;primaryKey"`
 	ChallengeHash []byte    `gorm:"type:bytea;not null;unique"`
 	Account       string    `gorm:"type:text;not null"`
+	Memo          string    `gorm:"type:text;not null;default:''"`
 	HomeDomain    string    `gorm:"type:text;not null"`
 	Network       string    `gorm:"type:text;not null"`
 	ExpiresAt     time.Time `gorm:"not null;index"`

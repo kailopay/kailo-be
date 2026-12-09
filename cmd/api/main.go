@@ -259,12 +259,17 @@ func run(ctx context.Context) error {
 	if anchorURL.Host == "" {
 		return errors.New("anchor base URL has no host")
 	}
+	sep10AccountLoader, err := stellaradapter.NewHorizonSEP10AccountLoader(cfg.Week1.Stellar.HorizonURL, &http.Client{Timeout: cfg.Week1.Stellar.Timeout})
+	if err != nil {
+		return fmt.Errorf("creating SEP-10 account loader: %w", err)
+	}
 	sep10Signer, err := stellaradapter.NewSEP10Signer(stellaradapter.SEP10SignerConfig{
 		ServerSecret:  cfg.Anchor.SEP10.SigningSecret,
 		Network:       cfg.Week1.Stellar.NetworkPassphrase,
 		WebAuthDomain: anchorURL.Host,
 		HomeDomain:    anchorURL.Host,
 		Timebound:     5 * time.Minute,
+		AccountLoader: sep10AccountLoader,
 	})
 	if err != nil {
 		return fmt.Errorf("creating SEP-10 signer: %w", err)

@@ -1,14 +1,26 @@
 package stellar
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/febry3/kailopay-be/internal/usecase"
 	"github.com/stellar/go-stellar-sdk/keypair"
 	"github.com/stellar/go-stellar-sdk/txnbuild"
+	"github.com/stellar/go-stellar-sdk/xdr"
+)
+
+const (
+	sep10MediumThreshold txnbuild.Threshold = 2
+	sep10ResponseLimit                     = 1 << 20
 )
 
 type SEP10SignerConfig struct {
@@ -17,6 +29,17 @@ type SEP10SignerConfig struct {
 	WebAuthDomain string
 	HomeDomain    string
 	Timebound     time.Duration
+	// AccountLoader resolves the on-chain signer set and thresholds for the
+	// authenticated account. When nil, verification falls back to the account
+	// master key, which is only safe for accounts that do not exist yet.
+	AccountLoader SEP10AccountLoader
+}
+
+// SEP10AccountLoader reads the signer set and medium threshold for an account.
+// exists is false when the account has not been funded yet; the master key is
+// then the only possible signer.
+type SEP10AccountLoader interface {
+	LoadSigners(ctx context.Context, accountID string) (signers map[string]int32, mediumThreshold uint8, exists bool, err error)
 }
 
 type SEP10Signer struct {
@@ -45,22 +68,40 @@ func (s *SEP10Signer) ServerAccount() string { return s.serverAccount }
 
 func (s *SEP10Signer) ValidateAccount(account string) error {
 	account = strings.TrimSpace(account)
-	if account == "" || !strings.HasPrefix(account, "G") {
-		return errors.New("SEP-10 requires a classic Stellar account")
+	if account == "" {
+		return errors.New("SEP-10 requires a Stellar account")
 	}
-	if _, err := keypair.ParseAddress(account); err != nil {
-		return fmt.Errorf("invalid Stellar account: %w", err)
+	if strings.HasPrefix(account, "G") {
+		if _, err := keypair.ParseAddress(account); err != nil {
+			return fmt.Errorf("invalid Stellar account: %w", err)
+		}
+		return nil
 	}
-	return nil
+	if strings.HasPrefix(account, "M") {
+		if _, err := xdr.AddressToMuxedAccount(account); err != nil {
+			return fmt.Errorf("invalid Stellar muxed account: %w", err)
+		}
+		return nil
+	}
+	return errors.New("SEP-10 requires a classic or muxed Stellar account")
 }
 
-func (s *SEP10Signer) BuildChallenge(account string) (string, []byte, error) {
+func (s *SEP10Signer) BuildChallenge(account, memo string) (string, []byte, error) {
 	if err := s.ValidateAccount(account); err != nil {
 		return "", nil, err
 	}
+	var memoID *txnbuild.MemoID
+	if strings.TrimSpace(memo) != "" {
+		parsed, err := strconv.ParseUint(strings.TrimSpace(memo), 10, 64)
+		if err != nil {
+			return "", nil, errors.New("SEP-10 memo must be an unsigned 64-bit integer")
+		}
+		value := txnbuild.MemoID(parsed)
+		memoID = &value
+	}
 	transaction, err := txnbuild.BuildChallengeTx(
 		s.server.Seed(), account, s.config.WebAuthDomain, s.config.HomeDomain,
-		s.config.Network, s.config.Timebound, nil,
+		s.config.Network, s.config.Timebound, memoID,
 	)
 	if err != nil {
 		return "", nil, fmt.Errorf("building SEP-10 challenge transaction: %w", err)
@@ -76,30 +117,94 @@ func (s *SEP10Signer) BuildChallenge(account string) (string, []byte, error) {
 	return encoded, append([]byte(nil), hash[:]...), nil
 }
 
-func (s *SEP10Signer) VerifyChallenge(challenge string) (string, []byte, error) {
-	transaction, account, matchedHomeDomain, _, err := txnbuild.ReadChallengeTx(
+func (s *SEP10Signer) VerifyChallenge(ctx context.Context, challenge string) (string, string, []byte, error) {
+	transaction, account, matchedHomeDomain, memo, err := txnbuild.ReadChallengeTx(
 		challenge, s.serverAccount, s.config.Network, s.config.WebAuthDomain, []string{s.config.HomeDomain},
 	)
 	if err != nil {
-		return "", nil, fmt.Errorf("reading SEP-10 challenge transaction: %w", err)
+		return "", "", nil, fmt.Errorf("reading SEP-10 challenge transaction: %w", err)
 	}
 	if matchedHomeDomain != s.config.HomeDomain {
-		return "", nil, errors.New("SEP-10 home domain mismatch")
+		return "", "", nil, errors.New("SEP-10 home domain mismatch")
 	}
 	if err := s.ValidateAccount(account); err != nil {
-		return "", nil, err
+		return "", "", nil, err
 	}
-	if _, err := txnbuild.VerifyChallengeTxSigners(
+	baseAccount, err := sep10ClassicAccount(account)
+	if err != nil {
+		return "", "", nil, err
+	}
+	signers, threshold, err := s.requiredSigners(ctx, baseAccount)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if _, err := txnbuild.VerifyChallengeTxThreshold(
 		challenge, s.serverAccount, s.config.Network, s.config.WebAuthDomain,
-		[]string{s.config.HomeDomain}, account,
+		[]string{s.config.HomeDomain}, threshold, signers,
 	); err != nil {
-		return "", nil, fmt.Errorf("verifying SEP-10 wallet signature: %w", err)
+		return "", "", nil, fmt.Errorf("verifying SEP-10 wallet signature: %w", err)
+	}
+	memoValue := ""
+	if memo != nil {
+		memoValue = strconv.FormatUint(uint64(*memo), 10)
 	}
 	hash, err := sep10ChallengeHash(transaction, s.config.Network)
 	if err != nil {
-		return "", nil, fmt.Errorf("hashing signed SEP-10 challenge: %w", err)
+		return "", "", nil, fmt.Errorf("hashing signed SEP-10 challenge: %w", err)
 	}
-	return account, append([]byte(nil), hash[:]...), nil
+	return account, memoValue, append([]byte(nil), hash[:]...), nil
+}
+
+// requiredSigners builds the signer summary used for threshold verification.
+// The server account is never part of the client signer summary, so a server
+// signature cannot contribute client weight.
+func (s *SEP10Signer) requiredSigners(ctx context.Context, account string) (txnbuild.SignerSummary, txnbuild.Threshold, error) {
+	summary := txnbuild.SignerSummary{}
+	if s.config.AccountLoader == nil {
+		// Local/test mode without Horizon: only an unfunded account can be
+		// authenticated this way, so the master key is the sole signer.
+		summary[account] = 1
+		return summary, 1, nil
+	}
+	signers, mediumThreshold, exists, err := s.config.AccountLoader.LoadSigners(ctx, account)
+	if err != nil {
+		return nil, 0, fmt.Errorf("loading SEP-10 account signers: %w", err)
+	}
+	if !exists {
+		// Master-key fallback is restricted to accounts that do not exist.
+		summary[account] = 1
+		return summary, 1, nil
+	}
+	for signer, weight := range signers {
+		if signer == s.serverAccount || weight <= 0 || !strings.HasPrefix(signer, "G") {
+			continue
+		}
+		summary[signer] = weight
+	}
+	if len(summary) == 0 {
+		return nil, 0, errors.New("SEP-10 account has no usable signers")
+	}
+	threshold := sep10MediumThreshold
+	if mediumThreshold > 0 {
+		threshold = txnbuild.Threshold(mediumThreshold)
+	}
+	return summary, threshold, nil
+}
+
+func sep10ClassicAccount(account string) (string, error) {
+	if !strings.HasPrefix(account, "M") {
+		return account, nil
+	}
+	muxed, err := xdr.AddressToMuxedAccount(account)
+	if err != nil {
+		return "", fmt.Errorf("parsing SEP-10 muxed account: %w", err)
+	}
+	classicID := muxed.ToAccountId()
+	classic, err := classicID.GetAddress()
+	if err != nil {
+		return "", fmt.Errorf("deriving SEP-10 classic account: %w", err)
+	}
+	return classic, nil
 }
 
 func sep10ChallengeHash(transaction *txnbuild.Transaction, network string) ([32]byte, error) {
@@ -110,4 +215,68 @@ func sep10ChallengeHash(transaction *txnbuild.Transaction, network string) ([32]
 	return unsigned.Hash(network)
 }
 
-var _ usecase.SEP10Signer = (*SEP10Signer)(nil)
+// HorizonSEP10AccountLoader resolves signer weights and thresholds from
+// Horizon's account endpoint.
+type HorizonSEP10AccountLoader struct {
+	endpoint   *url.URL
+	httpClient *http.Client
+}
+
+func NewHorizonSEP10AccountLoader(horizonURL string, httpClient *http.Client) (*HorizonSEP10AccountLoader, error) {
+	endpoint, err := url.Parse(strings.TrimRight(horizonURL, "/"))
+	if err != nil || !endpoint.IsAbs() || httpClient == nil {
+		return nil, errors.New("valid Horizon URL and HTTP client are required")
+	}
+	return &HorizonSEP10AccountLoader{endpoint: endpoint, httpClient: httpClient}, nil
+}
+
+func (l *HorizonSEP10AccountLoader) LoadSigners(ctx context.Context, accountID string) (map[string]int32, uint8, bool, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, l.endpoint.String()+"/accounts/"+url.PathEscape(accountID), nil)
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("creating Horizon account request: %w", err)
+	}
+	request.Header.Set("Accept", "application/json")
+	response, err := l.httpClient.Do(request)
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("requesting Horizon account: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, sep10ResponseLimit))
+		return nil, 0, false, nil
+	}
+	if response.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, sep10ResponseLimit))
+		return nil, 0, false, fmt.Errorf("Horizon account request failed with status %d", response.StatusCode)
+	}
+	var payload struct {
+		Thresholds struct {
+			MediumThreshold int32 `json:"med_threshold"`
+		} `json:"thresholds"`
+		Signers []struct {
+			Key    string `json:"key"`
+			Weight int32  `json:"weight"`
+		} `json:"signers"`
+	}
+	decoder := json.NewDecoder(io.LimitReader(response.Body, sep10ResponseLimit))
+	if err := decoder.Decode(&payload); err != nil {
+		return nil, 0, false, fmt.Errorf("decoding Horizon account: %w", err)
+	}
+	signers := make(map[string]int32, len(payload.Signers))
+	for _, signer := range payload.Signers {
+		if !strings.HasPrefix(signer.Key, "G") {
+			continue
+		}
+		signers[signer.Key] = signer.Weight
+	}
+	threshold := payload.Thresholds.MediumThreshold
+	if threshold < 0 || threshold > 255 {
+		return nil, 0, false, errors.New("Horizon account threshold is out of range")
+	}
+	return signers, uint8(threshold), true, nil
+}
+
+var (
+	_ usecase.SEP10Signer = (*SEP10Signer)(nil)
+	_ SEP10AccountLoader  = (*HorizonSEP10AccountLoader)(nil)
+)

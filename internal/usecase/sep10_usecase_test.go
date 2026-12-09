@@ -14,32 +14,36 @@ type sep10SignerFake struct {
 	challenge     string
 	challengeHash []byte
 	account       string
+	memo          string
 	buildErr      error
 	verifyErr     error
 	validateErr   error
 }
 
-func (f *sep10SignerFake) BuildChallenge(string) (string, []byte, error) {
+func (f *sep10SignerFake) BuildChallenge(string, string) (string, []byte, error) {
 	if f.buildErr != nil {
 		return "", nil, f.buildErr
 	}
 	return f.challenge, append([]byte(nil), f.challengeHash...), nil
 }
 
-func (f *sep10SignerFake) VerifyChallenge(string) (string, []byte, error) {
+func (f *sep10SignerFake) VerifyChallenge(context.Context, string) (string, string, []byte, error) {
 	if f.verifyErr != nil {
-		return "", nil, f.verifyErr
+		return "", "", nil, f.verifyErr
 	}
-	return f.account, append([]byte(nil), f.challengeHash...), nil
+	return f.account, f.memo, append([]byte(nil), f.challengeHash...), nil
 }
 
 func (f *sep10SignerFake) ValidateAccount(string) error { return f.validateErr }
 
 type sep10ChallengeRepositoryFake struct {
-	created    *entity.SEP10Challenge
-	stored     entity.SEP10Challenge
-	findErr    error
-	consumeErr error
+	created     *entity.SEP10Challenge
+	stored      entity.SEP10Challenge
+	findErr     error
+	consumeErr  error
+	withMemo    bool
+	withoutMemo bool
+	memoErr     error
 }
 
 func (f *sep10ChallengeRepositoryFake) Create(_ context.Context, challenge entity.SEP10Challenge) error {
@@ -61,6 +65,10 @@ func (f *sep10ChallengeRepositoryFake) Consume(_ context.Context, _ string, now 
 	}
 	f.stored.ConsumedAt = &now
 	return nil
+}
+
+func (f *sep10ChallengeRepositoryFake) MemoUsage(_ context.Context, _ string) (bool, bool, error) {
+	return f.withMemo, f.withoutMemo, f.memoErr
 }
 
 func newSEP10TestService(t *testing.T, signer *sep10SignerFake, repository *sep10ChallengeRepositoryFake, now *time.Time, audience string) *SEP10Usecase {
@@ -88,7 +96,7 @@ func TestSEP10ChallengeStoresOnlyHashAndReturnsTransaction(t *testing.T) {
 	repository := &sep10ChallengeRepositoryFake{}
 	service := newSEP10TestService(t, signer, repository, &now, "sep10")
 
-	view, err := service.Challenge(context.Background(), "GACCOUNT")
+	view, err := service.Challenge(context.Background(), "GACCOUNT", "")
 	if err != nil {
 		t.Fatalf("Challenge() error = %v", err)
 	}
@@ -204,5 +212,44 @@ func TestSEP10AuthenticateRejectsAlgorithmConfusion(t *testing.T) {
 	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"https://kailopay.test","sub":"GACCOUNT","aud":"sep10","exp":9999999999,"account":"GACCOUNT","typ":"sep10+jwt"}`))
 	if _, err := service.Authenticate(context.Background(), header+"."+payload+"."); !errors.Is(err, ErrSEP10InvalidToken) {
 		t.Fatalf("Authenticate(alg=none) error = %v, want ErrSEP10InvalidToken", err)
+	}
+}
+
+func TestSEP10ChallengeEnforcesSharedAccountMemoConsistency(t *testing.T) {
+	now := time.Date(2026, 9, 22, 12, 0, 0, 0, time.UTC)
+	signer := &sep10SignerFake{challenge: "challenge", challengeHash: []byte("hash")}
+	repository := &sep10ChallengeRepositoryFake{withMemo: true}
+	service := newSEP10TestService(t, signer, repository, &now, "sep10")
+	if _, err := service.Challenge(context.Background(), "GACCOUNT", ""); !errors.Is(err, ErrSEP10MemoInconsistent) {
+		t.Fatalf("Challenge(without memo) error = %v, want memo inconsistency", err)
+	}
+	repository.withMemo, repository.withoutMemo = false, true
+	if _, err := service.Challenge(context.Background(), "GACCOUNT", "42"); !errors.Is(err, ErrSEP10MemoInconsistent) {
+		t.Fatalf("Challenge(with memo) error = %v, want memo inconsistency", err)
+	}
+	repository.withoutMemo = false
+	if _, err := service.Challenge(context.Background(), "GACCOUNT", "not-a-memo"); !errors.Is(err, ErrSEP10InvalidAccount) {
+		t.Fatalf("Challenge(invalid memo) error = %v, want invalid account", err)
+	}
+}
+
+func TestSEP10ExchangeAndTokenIncludeSharedAccountMemo(t *testing.T) {
+	now := time.Date(2026, 9, 22, 12, 0, 0, 0, time.UTC)
+	signer := &sep10SignerFake{challengeHash: []byte("hash"), account: "GACCOUNT", memo: "77"}
+	repository := &sep10ChallengeRepositoryFake{stored: entity.SEP10Challenge{
+		ID: "challenge-id", ChallengeHash: []byte("hash"), Account: "GACCOUNT", Memo: "77",
+		ExpiresAt: now.Add(time.Minute), CreatedAt: now,
+	}}
+	service := newSEP10TestService(t, signer, repository, &now, "sep10")
+	view, err := service.Exchange(context.Background(), "signed-challenge")
+	if err != nil {
+		t.Fatalf("Exchange() error = %v", err)
+	}
+	principal, err := service.Authenticate(context.Background(), view.Token)
+	if err != nil {
+		t.Fatalf("Authenticate() error = %v", err)
+	}
+	if principal.Subject() != "GACCOUNT:77" || principal.Memo != "77" {
+		t.Fatalf("principal = %+v, subject = %q", principal, principal.Subject())
 	}
 }

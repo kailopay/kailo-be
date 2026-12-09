@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,13 +28,30 @@ var (
 	ErrSEP10AccountMismatch   = errors.New("sep-10 account mismatch")
 	ErrSEP10InvalidToken      = errors.New("invalid sep-10 token")
 	ErrSEP10ChallengeNotFound = errors.New("sep-10 challenge not found")
+	ErrSEP10MemoInconsistent  = errors.New("sep-10 shared account memo is inconsistent")
 )
 
-// SEP10Principal identifies the classic Stellar account authenticated by a
-// SEP-10 bearer token.
+// SEP10Principal identifies the Stellar account authenticated by a SEP-10
+// bearer token. Memo is set for shared accounts authenticated with a memo ID.
 type SEP10Principal struct {
 	Account string
+	Memo    string
 	TokenID string
+}
+
+// Subject returns the SEP-10 `sub` value: a muxed account, a classic account,
+// or the account plus memo for shared accounts.
+func (p SEP10Principal) Subject() string {
+	return sep10Subject(p.Account, p.Memo)
+}
+
+func sep10Subject(account, memo string) string {
+	account = strings.TrimSpace(account)
+	memo = strings.TrimSpace(memo)
+	if memo == "" {
+		return account
+	}
+	return account + ":" + memo
 }
 
 type SEP10ChallengeView struct {
@@ -51,11 +69,16 @@ type SEP10ChallengeRepository interface {
 	Create(ctx context.Context, challenge entity.SEP10Challenge) error
 	FindByHash(ctx context.Context, challengeHash []byte) (entity.SEP10Challenge, error)
 	Consume(ctx context.Context, challengeID string, now time.Time) error
+	// MemoUsage reports whether the account has previously completed
+	// challenges with a memo and without one. It enforces shared-account
+	// consistency so an account cannot switch between shared and individual
+	// authentication.
+	MemoUsage(ctx context.Context, account string) (withMemo, withoutMemo bool, err error)
 }
 
 type SEP10Signer interface {
-	BuildChallenge(account string) (challenge string, challengeHash []byte, err error)
-	VerifyChallenge(challenge string) (account string, challengeHash []byte, err error)
+	BuildChallenge(account, memo string) (challenge string, challengeHash []byte, err error)
+	VerifyChallenge(ctx context.Context, challenge string) (account, memo string, challengeHash []byte, err error)
 	ValidateAccount(account string) error
 }
 
@@ -77,7 +100,7 @@ type SEP10ServiceConfig struct {
 }
 
 type SEP10Service interface {
-	Challenge(ctx context.Context, account string) (SEP10ChallengeView, error)
+	Challenge(ctx context.Context, account, memo string) (SEP10ChallengeView, error)
 	Exchange(ctx context.Context, signedChallenge string) (SEP10TokenView, error)
 	Authenticate(ctx context.Context, token string) (SEP10Principal, error)
 }
@@ -108,12 +131,26 @@ func NewSEP10Usecase(dependencies SEP10Dependencies, config SEP10ServiceConfig) 
 	return &SEP10Usecase{dependencies: dependencies, config: config, signer: signer, key: key}, nil
 }
 
-func (s *SEP10Usecase) Challenge(ctx context.Context, account string) (SEP10ChallengeView, error) {
+func (s *SEP10Usecase) Challenge(ctx context.Context, account, memo string) (SEP10ChallengeView, error) {
 	account = strings.TrimSpace(account)
+	memo = strings.TrimSpace(memo)
 	if account == "" || s.dependencies.Signer.ValidateAccount(account) != nil {
 		return SEP10ChallengeView{}, ErrSEP10InvalidAccount
 	}
-	transaction, challengeHash, err := s.dependencies.Signer.BuildChallenge(account)
+	if strings.HasPrefix(account, "M") && memo != "" {
+		return SEP10ChallengeView{}, ErrSEP10InvalidAccount
+	}
+	if memo != "" && !validSEP10Memo(memo) {
+		return SEP10ChallengeView{}, ErrSEP10InvalidAccount
+	}
+	withMemo, withoutMemo, err := s.dependencies.Challenges.MemoUsage(ctx, account)
+	if err != nil {
+		return SEP10ChallengeView{}, fmt.Errorf("checking SEP-10 account memo usage: %w", err)
+	}
+	if (memo != "" && withoutMemo) || (memo == "" && withMemo) {
+		return SEP10ChallengeView{}, ErrSEP10MemoInconsistent
+	}
+	transaction, challengeHash, err := s.dependencies.Signer.BuildChallenge(account, memo)
 	if err != nil {
 		return SEP10ChallengeView{}, fmt.Errorf("building SEP-10 challenge: %w", ErrSEP10InvalidChallenge)
 	}
@@ -127,7 +164,7 @@ func (s *SEP10Usecase) Challenge(ctx context.Context, account string) (SEP10Chal
 		return SEP10ChallengeView{}, fmt.Errorf("generating SEP-10 challenge id: %w", err)
 	}
 	if err := s.dependencies.Challenges.Create(ctx, entity.SEP10Challenge{
-		ID: id, ChallengeHash: append([]byte(nil), challengeHash...), Account: account,
+		ID: id, ChallengeHash: append([]byte(nil), challengeHash...), Account: account, Memo: memo,
 		HomeDomain: s.config.HomeDomain, Network: s.config.Network, ExpiresAt: expiresAt, CreatedAt: now,
 	}); err != nil {
 		return SEP10ChallengeView{}, fmt.Errorf("storing SEP-10 challenge: %w", err)
@@ -140,7 +177,7 @@ func (s *SEP10Usecase) Exchange(ctx context.Context, signedChallenge string) (SE
 	if signedChallenge == "" || len(signedChallenge) > 1<<20 {
 		return SEP10TokenView{}, ErrSEP10InvalidChallenge
 	}
-	account, challengeHash, err := s.dependencies.Signer.VerifyChallenge(signedChallenge)
+	account, memo, challengeHash, err := s.dependencies.Signer.VerifyChallenge(ctx, signedChallenge)
 	if err != nil {
 		return SEP10TokenView{}, ErrSEP10InvalidChallenge
 	}
@@ -161,7 +198,7 @@ func (s *SEP10Usecase) Exchange(ctx context.Context, signedChallenge string) (SE
 	if !now.Before(challenge.ExpiresAt) {
 		return SEP10TokenView{}, ErrSEP10ChallengeExpired
 	}
-	if account != challenge.Account {
+	if account != challenge.Account || memo != challenge.Memo {
 		return SEP10TokenView{}, ErrSEP10AccountMismatch
 	}
 	if err := s.dependencies.Challenges.Consume(ctx, challenge.ID, now); err != nil {
@@ -175,16 +212,18 @@ func (s *SEP10Usecase) Exchange(ctx context.Context, signedChallenge string) (SE
 		return SEP10TokenView{}, fmt.Errorf("generating SEP-10 token id: %w", err)
 	}
 	expiresAt := now.Add(s.config.TokenTTL)
+	subject := sep10Subject(account, memo)
 	claims := sep10TokenClaims{
 		Claims: jwt.Claims{
 			Issuer:   s.config.TokenIssuer,
-			Subject:  account,
+			Subject:  subject,
 			Audience: jwt.Audience{s.config.TokenAudience},
 			Expiry:   jwt.NewNumericDate(expiresAt),
 			IssuedAt: jwt.NewNumericDate(now),
 			ID:       tokenID,
 		},
 		Account:   account,
+		Memo:      memo,
 		TokenType: "sep10+jwt",
 	}
 	token, err := jwt.Signed(s.signer).Claims(claims).Serialize()
@@ -219,16 +258,21 @@ func (s *SEP10Usecase) Authenticate(ctx context.Context, token string) (SEP10Pri
 	}, 0); err != nil {
 		return SEP10Principal{}, ErrSEP10InvalidToken
 	}
-	if claims.Account == "" || claims.Account != claims.Subject || claims.ID == "" || claims.TokenType != "sep10+jwt" ||
+	if claims.Account == "" || claims.Subject != sep10Subject(claims.Account, claims.Memo) ||
+		claims.ID == "" || claims.TokenType != "sep10+jwt" ||
 		s.dependencies.Signer.ValidateAccount(claims.Account) != nil {
 		return SEP10Principal{}, ErrSEP10InvalidToken
 	}
-	return SEP10Principal{Account: claims.Account, TokenID: claims.ID}, nil
+	if claims.Memo != "" && !validSEP10Memo(claims.Memo) {
+		return SEP10Principal{}, ErrSEP10InvalidToken
+	}
+	return SEP10Principal{Account: claims.Account, Memo: claims.Memo, TokenID: claims.ID}, nil
 }
 
 type sep10TokenClaims struct {
 	jwt.Claims
 	Account   string `json:"account"`
+	Memo      string `json:"memo,omitempty"`
 	TokenType string `json:"typ,omitempty"`
 }
 
@@ -252,4 +296,19 @@ func isLoopbackHost(host string) bool {
 		return true
 	}
 	return false
+}
+
+// validSEP10Memo accepts the SEP-10 memo parameter: a base-10 unsigned 64-bit
+// identifier without leading sign or whitespace.
+func validSEP10Memo(memo string) bool {
+	if memo == "" || len(memo) > 20 {
+		return false
+	}
+	for _, character := range memo {
+		if character < '0' || character > '9' {
+			return false
+		}
+	}
+	_, err := strconv.ParseUint(memo, 10, 64)
+	return err == nil
 }

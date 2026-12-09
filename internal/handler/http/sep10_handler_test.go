@@ -17,7 +17,7 @@ type sep10HandlerServiceFake struct {
 	err       error
 }
 
-func (f sep10HandlerServiceFake) Challenge(context.Context, string) (usecase.SEP10ChallengeView, error) {
+func (f sep10HandlerServiceFake) Challenge(context.Context, string, string) (usecase.SEP10ChallengeView, error) {
 	return f.challenge, f.err
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/febry3/kailopay-be/internal/entity"
@@ -52,6 +53,24 @@ func (r *SEP10Repository) Consume(ctx context.Context, challengeID string, now t
 		return usecase.ErrSEP10ChallengeNotFound
 	}
 	return usecase.ErrSEP10ChallengeConsumed
+}
+
+func (r *SEP10Repository) MemoUsage(ctx context.Context, account string) (bool, bool, error) {
+	var memos []string
+	if err := r.db.WithContext(ctx).Model(&entity.SEP10Challenge{}).
+		Where("account = ? AND consumed_at IS NOT NULL", account).
+		Distinct().Pluck("memo", &memos).Error; err != nil {
+		return false, false, fmt.Errorf("reading SEP-10 account memo usage: %w", err)
+	}
+	var withMemo, withoutMemo bool
+	for _, memo := range memos {
+		if strings.TrimSpace(memo) == "" {
+			withoutMemo = true
+		} else {
+			withMemo = true
+		}
+	}
+	return withMemo, withoutMemo, nil
 }
 
 var _ usecase.SEP10ChallengeRepository = (*SEP10Repository)(nil)
