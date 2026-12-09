@@ -109,8 +109,8 @@ jobs:
         working-directory: kailo-sdk
         run: pnpm build && pnpm test
 
-  e2e-schema:
-    name: e2e schema (postgres)
+  e2e:
+    name: e2e api + db (postgres)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -127,7 +127,25 @@ jobs:
           --health-timeout 3s
           --health-retries 20
     env:
+      APP_ENV: local
+      APP_VERSION: ci
+      HTTP_ADDRESS: :8080
+      HTTP_ALLOWED_ORIGINS: http://localhost:3000
+      ANCHOR_BASE_URL: http://localhost:8080
+      SEP10_SIGNING_SECRET: SBRVW3XQKQYQ7Y6Q6Q6Q6Q6Q6Q6Q6Q6Q6Q6Q6Q6Q6Q6Q6Q6Q6Q6Q
       DATABASE_DSN: postgres://postgres:postgres@localhost:5432/kailopay_e2e?sslmode=disable&TimeZone=UTC
+      MINIO_ENDPOINT: localhost:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_BUCKET: kailopay-profile
+      MINIO_REGION: us-east-1
+      MINIO_USE_SSL: "false"
+      MINIO_SCHEME: http
+      AUTH_COOKIE_NAME: kailopay_session
+      AUTH_EMAIL_LINK_BASE_URL: http://localhost:3000
+      GMAIL_APP_PASSWORD: dummy
+      PERSONA_CREDENTIALS: dummy
+      PERSONA_ENVIRONMENT: sandbox
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -144,15 +162,22 @@ jobs:
           cache-dependency-path: e2e/pnpm-lock.yaml
       - name: Apply migrations
         run: go run ./cmd/migrate
+      - name: Start API
+        run: |
+          go run ./cmd/api > /tmp/api.log 2>&1 & echo $! > /tmp/api.pid
+          for i in $(seq 1 30); do curl -sf http://localhost:8080/health && break; sleep 1; done
       - name: Install e2e deps
         working-directory: e2e
         run: pnpm install --frozen-lockfile=false
-      - name: Run DB schema e2e
+      - name: Run Playwright e2e (API + DB)
         working-directory: e2e
         env:
-          SKIP_API_CHECK: "1"
+          API_BASE_URL: http://localhost:8080
           DATABASE_DSN: postgres://postgres:postgres@localhost:5432/kailopay_e2e?sslmode=disable&TimeZone=UTC
-        run: pnpm exec playwright test tests/schema.spec.ts
+        run: pnpm test:e2e
+      - name: API logs on failure
+        if: failure()
+        run: tail -200 /tmp/api.log || true
 
   secrets:
     name: secret scan
