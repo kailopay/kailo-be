@@ -10,6 +10,7 @@ import (
 
 	"github.com/febry3/kailopay-be/internal/usecase"
 	"github.com/stellar/go-stellar-sdk/keypair"
+	"github.com/stellar/go-stellar-sdk/txnbuild"
 )
 
 func TestBuildCreatesSignedNativeXLMTransaction(t *testing.T) {
@@ -200,5 +201,91 @@ func TestRecentPaymentsParsesNativeAndCreditPaymentsWithMemos(t *testing.T) {
 	if creditPayment.TransactionHash != "hash-4" || creditPayment.To != "GDEPOSIT" || creditPayment.AssetCode != "KXLM" ||
 		creditPayment.AssetIssuer != "GISSUER" || creditPayment.Amount != 400_000_000 || creditPayment.Memo != "offorder-2" {
 		t.Fatalf("credit payment = %+v", creditPayment)
+	}
+}
+
+func TestBuildUsesCappedHorizonFeeStatistics(t *testing.T) {
+	var rawSeed [32]byte
+	copy(rawSeed[:], []byte("kailopay-fee-stats-test-seed"))
+	sourceKey, err := keypair.FromRawSeed(rawSeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	destination := keypair.MustRandom().Address()
+	charged := "700"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/accounts/" + sourceKey.Address():
+			_, _ = fmt.Fprint(w, `{"sequence":"12345","balances":[{"asset_type":"native","balance":"100.0000000","selling_liabilities":"0.0000000"}]}`)
+		case "/fee_stats":
+			_, _ = fmt.Fprintf(w, `{"fee_charged":{"p90":%q,"mode":"100"}}`, charged)
+		default:
+			t.Errorf("path = %q", r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	client, err := New(Config{HorizonURL: server.URL, NetworkPassphrase: "Test SDF Network ; September 2015",
+		TreasurySecret: sourceKey.Seed(), ExpectedSignerAddress: sourceKey.Address(),
+		HTTPClient: server.Client(), TransactionTimeout: time.Minute, MaxBaseFee: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	built, err := client.Build(context.Background(), usecase.Transfer{OrderID: "order-fee", Source: sourceKey.Address(),
+		Destination: destination, Amount: 10_000_000})
+	if err != nil {
+		t.Fatalf("Build() error = %v", err)
+	}
+	parsed, err := txnbuild.TransactionFromXDR(built.Envelope)
+	if err != nil {
+		t.Fatalf("TransactionFromXDR() error = %v", err)
+	}
+	tx, ok := parsed.Transaction()
+	if !ok {
+		t.Fatal("envelope is not a classic transaction")
+	}
+	if tx.BaseFee() != 700 {
+		t.Fatalf("base fee = %d, want 700", tx.BaseFee())
+	}
+
+	charged = "5000"
+	client.feeMu.Lock()
+	client.feeExpires = time.Time{}
+	client.feeMu.Unlock()
+	built, err = client.Build(context.Background(), usecase.Transfer{OrderID: "order-fee-cap", Source: sourceKey.Address(),
+		Destination: destination, Amount: 10_000_000})
+	if err != nil {
+		t.Fatalf("Build(capped) error = %v", err)
+	}
+	parsed, _ = txnbuild.TransactionFromXDR(built.Envelope)
+	tx, _ = parsed.Transaction()
+	if tx.BaseFee() != 1000 {
+		t.Fatalf("capped base fee = %d, want 1000", tx.BaseFee())
+	}
+}
+
+func TestNewRejectsMismatchedSignerAndMissingNetwork(t *testing.T) {
+	source := keypair.MustRandom()
+	other := keypair.MustRandom().Address()
+	base := Config{HorizonURL: "https://horizon-testnet.stellar.org", NetworkPassphrase: "Test SDF Network ; September 2015",
+		TreasurySecret: source.Seed(), HTTPClient: http.DefaultClient, TransactionTimeout: time.Minute}
+
+	mismatched := base
+	mismatched.ExpectedSignerAddress = other
+	if _, err := New(mismatched); err == nil {
+		t.Fatal("New() accepted a secret for a different account")
+	}
+	noNetwork := base
+	noNetwork.NetworkPassphrase = ""
+	if _, err := New(noNetwork); err == nil {
+		t.Fatal("New() accepted a missing network passphrase")
+	}
+	badSecret := base
+	badSecret.TreasurySecret = "not-a-secret"
+	if _, err := New(badSecret); err == nil {
+		t.Fatal("New() accepted an invalid signing secret")
+	}
+	if _, err := New(base); err != nil {
+		t.Fatalf("New(valid) error = %v", err)
 	}
 }

@@ -262,6 +262,7 @@ func Load() (Config, error) {
 				NetworkPassphrase:      v.GetString("stellar.network_passphrase"),
 				TreasuryAccount:        v.GetString("stellar.treasury_account"),
 				OperatingBufferStroops: v.GetInt64("stellar.operating_buffer_stroops"),
+				MaxBaseFee:             v.GetInt64("stellar.max_base_fee"),
 				Timeout:                v.GetDuration("stellar.timeout"),
 			},
 			Worker: WorkerConfig{
@@ -695,6 +696,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("stellar.horizon_url", "https://horizon-testnet.stellar.org")
 	v.SetDefault("stellar.network_passphrase", StellarTestnetPassphrase)
 	v.SetDefault("stellar.operating_buffer_stroops", int64(10_000_000))
+	v.SetDefault("stellar.max_base_fee", int64(1_000))
 	v.SetDefault("stellar.timeout", 10*time.Second)
 	v.SetDefault("worker.poll_interval", time.Second)
 	v.SetDefault("worker.lease_duration", 30*time.Second)
@@ -798,6 +800,7 @@ func environmentBindings() map[string]string {
 		"stellar.treasury_account":                 "STELLAR_TREASURY_ACCOUNT",
 		"stellar.treasury_secret":                  "STELLAR_TREASURY_SECRET",
 		"stellar.operating_buffer_stroops":         "STELLAR_OPERATING_BUFFER_STROOPS",
+		"stellar.max_base_fee":                     "STELLAR_MAX_BASE_FEE",
 		"stellar.timeout":                          "STELLAR_TIMEOUT",
 		"worker.poll_interval":                     "WORKER_POLL_INTERVAL",
 		"worker.lease_duration":                    "WORKER_LEASE_DURATION",

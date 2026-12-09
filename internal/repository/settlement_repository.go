@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/febry3/kailopay-be/internal/entity"
@@ -27,6 +29,44 @@ func NewSettlementRepository(db *gorm.DB, maxAttempts int) *SettlementRepository
 // LeaseOutbox leases one message of the given topic. The payload is decoded
 // into the job via the supplied decoder so multiple topics share the
 // leasing machinery.
+// AcquireSourceLock takes a session-level PostgreSQL advisory lock keyed by the
+// Stellar source account. The lock is held on a dedicated connection so it
+// spans the build/submit calls; concurrent workers get ErrSourceBusy and retry
+// instead of racing the account sequence.
+func (r *SettlementRepository) AcquireSourceLock(ctx context.Context, source string) (func(), error) {
+	source = strings.TrimSpace(source)
+	if source == "" {
+		return nil, errors.New("Stellar source account is required")
+	}
+	sqlDB, err := r.db.DB()
+	if err != nil {
+		return nil, fmt.Errorf("accessing database handle: %w", err)
+	}
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("acquiring source lock connection: %w", err)
+	}
+	var acquired bool
+	if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock(hashtextextended($1, 0))", "stellar-source:"+source).Scan(&acquired); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("acquiring Stellar source lock: %w", err)
+	}
+	if !acquired {
+		_ = conn.Close()
+		return nil, usecase.ErrSourceBusy
+	}
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _ = conn.ExecContext(unlockCtx, "SELECT pg_advisory_unlock(hashtextextended($1, 0))", "stellar-source:"+source)
+			_ = conn.Close()
+		})
+	}
+	return release, nil
+}
+
 func (r *SettlementRepository) LeaseOutbox(ctx context.Context, topic, workerID string, now time.Time, duration time.Duration, decode func([]byte) (usecase.Job, error)) (usecase.Job, error) {
 	var job usecase.Job
 	err := r.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {

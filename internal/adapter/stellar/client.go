@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/febry3/kailopay-be/internal/entity"
@@ -28,6 +29,9 @@ type Config struct {
 	ExpectedSignerAddress string
 	HTTPClient            *http.Client
 	TransactionTimeout    time.Duration
+	// MaxBaseFee enables Horizon fee-statistics pricing when greater than the
+	// network minimum fee. Zero keeps the minimum fee (useful for tests).
+	MaxBaseFee int64
 }
 
 type Client struct {
@@ -36,6 +40,10 @@ type Client struct {
 	signer     *keypair.Full
 	httpClient *http.Client
 	txTimeout  time.Duration
+	maxBaseFee int64
+	feeMu      sync.Mutex
+	fee        int64
+	feeExpires time.Time
 }
 
 func New(config Config) (*Client, error) {
@@ -53,6 +61,9 @@ func New(config Config) (*Client, error) {
 	client.passphrase = config.NetworkPassphrase
 	client.signer = signer
 	client.txTimeout = config.TransactionTimeout
+	if config.MaxBaseFee > txnbuild.MinBaseFee {
+		client.maxBaseFee = config.MaxBaseFee
+	}
 	return client, nil
 }
 
@@ -126,7 +137,7 @@ func (c *Client) Build(ctx context.Context, transfer usecase.Transfer) (usecase.
 	}
 	transaction, err := txnbuild.NewTransaction(txnbuild.TransactionParams{
 		SourceAccount: &source, IncrementSequenceNum: true, Operations: []txnbuild.Operation{operation},
-		BaseFee: txnbuild.MinBaseFee, Memo: txnbuild.MemoText(memo),
+		BaseFee: c.baseFee(ctx), Memo: txnbuild.MemoText(memo),
 		Preconditions: txnbuild.Preconditions{TimeBounds: txnbuild.NewTimeout(int64(c.txTimeout.Seconds()))},
 	})
 	if err != nil {
@@ -473,6 +484,54 @@ func (c *Client) ValidateCreditAssetTrustline(ctx context.Context, accountID, co
 		return errors.New("KXLM trustline is missing or not clawback-enabled")
 	}
 	return nil
+}
+
+// baseFee returns a fee-statistics price capped by the configured maximum. A
+// failed or malformed lookup falls back to the network minimum so pricing never
+// blocks settlement.
+func (c *Client) baseFee(ctx context.Context) int64 {
+	if c.maxBaseFee <= txnbuild.MinBaseFee {
+		return txnbuild.MinBaseFee
+	}
+	c.feeMu.Lock()
+	if c.fee > 0 && time.Now().Before(c.feeExpires) {
+		fee := c.fee
+		c.feeMu.Unlock()
+		return fee
+	}
+	c.feeMu.Unlock()
+
+	fee := int64(txnbuild.MinBaseFee)
+	request, err := c.request(ctx, http.MethodGet, "/fee_stats", nil)
+	if err == nil {
+		if status, body, doErr := c.do(request); doErr == nil && status == http.StatusOK {
+			var payload struct {
+				FeeCharged struct {
+					P90  string `json:"p90"`
+					Mode string `json:"mode"`
+				} `json:"fee_charged"`
+			}
+			if json.Unmarshal(body, &payload) == nil {
+				for _, candidate := range []string{payload.FeeCharged.P90, payload.FeeCharged.Mode} {
+					if parsed, parseErr := strconv.ParseInt(strings.TrimSpace(candidate), 10, 64); parseErr == nil && parsed > 0 {
+						fee = parsed
+						break
+					}
+				}
+			}
+		}
+	}
+	if fee > c.maxBaseFee {
+		fee = c.maxBaseFee
+	}
+	if fee < txnbuild.MinBaseFee {
+		fee = txnbuild.MinBaseFee
+	}
+	c.feeMu.Lock()
+	c.fee = fee
+	c.feeExpires = time.Now().Add(30 * time.Second)
+	c.feeMu.Unlock()
+	return fee
 }
 
 func (c *Client) account(ctx context.Context, accountID string) (horizonAccount, error) {

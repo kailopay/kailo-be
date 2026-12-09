@@ -9,7 +9,10 @@ import (
 	"github.com/febry3/kailopay-be/internal/entity"
 )
 
-var ErrNoJob = errors.New("no settlement job available")
+var (
+	ErrNoJob      = errors.New("no settlement job available")
+	ErrSourceBusy = errors.New("stellar source account is already submitting")
+)
 
 type SubmissionResult string
 
@@ -57,6 +60,9 @@ type Submission struct {
 type SettlementRepository interface {
 	Lease(ctx context.Context, workerID string, now time.Time, duration time.Duration) (Job, error)
 	LoadIntent(ctx context.Context, intentID string) (Intent, error)
+	// AcquireSourceLock serializes build-and-submit for one source account so
+	// concurrent workers cannot race the same sequence number.
+	AcquireSourceLock(ctx context.Context, source string) (release func(), err error)
 	MarkSubmitted(ctx context.Context, intentID, hash string, now time.Time) error
 	Confirm(ctx context.Context, intentID, hash string, ledgerAt time.Time) error
 	MarkUnknown(ctx context.Context, intentID, safeError string) error
@@ -126,6 +132,15 @@ func (s *SettlementUsecase) RunOnce(ctx context.Context, workerID string) (bool,
 	if intent.TransactionHash != "" {
 		return true, s.reconcile(ctx, intent.IntentID, intent.TransactionHash)
 	}
+	release, err := s.repository.AcquireSourceLock(ctx, intent.Transfer.Source)
+	if errors.Is(err, ErrSourceBusy) {
+		return true, s.repository.RetryLater(ctx, intent.IntentID, now.Add(s.config.RetryDelay), "source account busy")
+	}
+	if err != nil {
+		_ = s.repository.RetryLater(ctx, intent.IntentID, now.Add(s.config.RetryDelay), "source lock unavailable")
+		return true, fmt.Errorf("locking Stellar source account: %w", err)
+	}
+	defer release()
 	built, err := s.network.Build(ctx, intent.Transfer)
 	if err != nil {
 		_ = s.repository.RetryLater(ctx, intent.IntentID, now.Add(s.config.RetryDelay), "building transaction failed")

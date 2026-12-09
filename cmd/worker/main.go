@@ -100,7 +100,8 @@ func run(ctx context.Context) error {
 	network, err := stellaradapter.New(stellaradapter.Config{HorizonURL: cfg.Week1.Stellar.HorizonURL,
 		NetworkPassphrase: cfg.Week1.Stellar.NetworkPassphrase, TreasurySecret: treasurySecret,
 		ExpectedSignerAddress: cfg.Week1.Stellar.TreasuryAccount,
-		HTTPClient:            httpClient, TransactionTimeout: cfg.Week1.Worker.SubmissionTimeout})
+		HTTPClient:            httpClient, TransactionTimeout: cfg.Week1.Worker.SubmissionTimeout,
+		MaxBaseFee: cfg.Week1.Stellar.MaxBaseFee})
 	if err != nil {
 		return fmt.Errorf("creating Stellar client: %w", err)
 	}
@@ -111,7 +112,8 @@ func run(ctx context.Context) error {
 	retirementNetwork, err := stellaradapter.New(stellaradapter.Config{HorizonURL: cfg.Week1.Stellar.HorizonURL,
 		NetworkPassphrase: cfg.Week1.Stellar.NetworkPassphrase, TreasurySecret: depositSecret,
 		ExpectedSignerAddress: cfg.Week1.Offramp.DepositAccount,
-		HTTPClient:            httpClient, TransactionTimeout: cfg.Week1.Worker.SubmissionTimeout})
+		HTTPClient:            httpClient, TransactionTimeout: cfg.Week1.Worker.SubmissionTimeout,
+		MaxBaseFee: cfg.Week1.Stellar.MaxBaseFee})
 	if err != nil {
 		return fmt.Errorf("creating deposit signer client: %w", err)
 	}

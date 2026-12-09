@@ -15,6 +15,9 @@ type settlementStoreFake struct {
 	resetCalls  int
 	retryErrors []string
 	released    int
+	lockErr     error
+	lockCalls   int
+	unlockCalls int
 }
 
 func (s *settlementStoreFake) Lease(context.Context, string, time.Time, time.Duration) (Job, error) {
@@ -22,6 +25,13 @@ func (s *settlementStoreFake) Lease(context.Context, string, time.Time, time.Dur
 }
 func (s *settlementStoreFake) LoadIntent(context.Context, string) (Intent, error) {
 	return s.intent, nil
+}
+func (s *settlementStoreFake) AcquireSourceLock(context.Context, string) (func(), error) {
+	if s.lockErr != nil {
+		return nil, s.lockErr
+	}
+	s.lockCalls++
+	return func() { s.unlockCalls++ }, nil
 }
 func (s *settlementStoreFake) MarkSubmitted(_ context.Context, _ string, hash string, _ time.Time) error {
 	s.intent.TransactionHash = hash
@@ -121,4 +131,38 @@ type retryableNetworkFake struct{ settlementNetworkFake }
 func (n *retryableNetworkFake) Submit(context.Context, BuiltTransaction) (Submission, error) {
 	n.submitCalls++
 	return Submission{Result: SubmissionRetryable, SafeError: "Stellar sequence conflict"}, nil
+}
+
+func TestSourceLockSerializesBuildAndSubmit(t *testing.T) {
+	store := &settlementStoreFake{job: Job{OutboxID: "outbox-1", IntentID: "intent-1"}, intent: Intent{IntentID: "intent-1", Transfer: Transfer{Amount: 100}}}
+	network := &settlementNetworkFake{}
+	service, err := NewSettlementUsecase(store, network, SettlementConfig{LeaseDuration: time.Minute, RetryDelay: time.Second, Now: time.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RunOnce(context.Background(), "worker-1"); err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+	if store.lockCalls != 1 || store.unlockCalls != 1 {
+		t.Fatalf("locks = %d/%d, want 1/1", store.lockCalls, store.unlockCalls)
+	}
+}
+
+func TestBusySourceIsRescheduledWithoutBuilding(t *testing.T) {
+	store := &settlementStoreFake{job: Job{OutboxID: "outbox-1", IntentID: "intent-1"},
+		intent: Intent{IntentID: "intent-1", Transfer: Transfer{Amount: 100}}, lockErr: ErrSourceBusy}
+	network := &settlementNetworkFake{}
+	service, err := NewSettlementUsecase(store, network, SettlementConfig{LeaseDuration: time.Minute, RetryDelay: time.Second, Now: time.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.RunOnce(context.Background(), "worker-1"); err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+	if network.buildCalls != 0 || network.submitCalls != 0 {
+		t.Fatalf("busy source built/submitted: %d/%d", network.buildCalls, network.submitCalls)
+	}
+	if len(store.retryErrors) != 1 || store.retryErrors[0] != "source account busy" {
+		t.Fatalf("retry errors = %v", store.retryErrors)
+	}
 }

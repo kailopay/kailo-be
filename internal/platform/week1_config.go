@@ -61,6 +61,7 @@ type StellarConfig struct {
 	NetworkPassphrase      string
 	TreasuryAccount        string
 	OperatingBufferStroops int64
+	MaxBaseFee             int64
 	Timeout                time.Duration
 }
 
