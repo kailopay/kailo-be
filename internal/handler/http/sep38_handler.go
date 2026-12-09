@@ -63,7 +63,7 @@ func (h *Sep38Handler) CreateQuote(c *gin.Context) {
 		h.writeQuoteError(c, err)
 		return
 	}
-	h.writeQuote(c, quote)
+	h.writeQuoteStatus(c, http.StatusCreated, quote)
 }
 
 func (h *Sep38Handler) GetQuote(c *gin.Context) {
@@ -81,6 +81,10 @@ func (h *Sep38Handler) GetQuote(c *gin.Context) {
 }
 
 func (h *Sep38Handler) writeQuote(c *gin.Context, quote usecase.Sep38QuoteView) {
+	h.writeQuoteStatus(c, http.StatusOK, quote)
+}
+
+func (h *Sep38Handler) writeQuoteStatus(c *gin.Context, status int, quote usecase.Sep38QuoteView) {
 	response := gin.H{
 		"id": quote.QuoteID, "quote_id": quote.QuoteID,
 		"sell_asset": quote.SellAsset, "buy_asset": quote.BuyAsset,
@@ -96,7 +100,7 @@ func (h *Sep38Handler) writeQuote(c *gin.Context, quote usecase.Sep38QuoteView) 
 	if quote.BuyDeliveryMethod != "" {
 		response["buy_delivery_method"] = quote.BuyDeliveryMethod
 	}
-	c.JSON(http.StatusOK, response)
+	c.JSON(status, response)
 }
 
 func (h *Sep38Handler) writeQuoteError(c *gin.Context, err error) {
