@@ -151,6 +151,10 @@ jobs:
       GMAIL_APP_PASSWORD: dummy
       PERSONA_CREDENTIALS: dummy
       PERSONA_ENVIRONMENT: sandbox
+      XENDIT_SECRET_KEY: xnd_development_ci
+      XENDIT_CALLBACK_TOKEN: 01234567890123456789012345678901
+      API_KEY_PEPPER: 01234567890123456789012345678901
+      COINMARKETCAP_API_KEY: dummy
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
