@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
+	"golang.org/x/crypto/hkdf"
 	"net"
 	"net/http"
 	"net/netip"
@@ -56,28 +58,54 @@ type WebhookSecretProtector interface {
 }
 
 // WebhookSecretBox uses an authenticated encryption key supplied by the
-// application secret configuration. The protected bytes are safe to encode in
-// the existing secret_reference column.
+// application secret configuration. The key is derived with HKDF and a
+// versioned info value so it is distinct from other uses of the same root
+// material, and the associated data binds a ciphertext to its purpose.
 type WebhookSecretBox struct {
-	aead cipher.AEAD
+	aead     cipher.AEAD
+	previous []cipher.AEAD
 }
 
+const webhookSecretAAD = "kailopay/webhook-secret/v1"
+
 func NewWebhookSecretBox(key []byte) (*WebhookSecretBox, error) {
-	cipherKey := key
-	if len(key) > 32 {
-		keyMAC := hmac.New(sha256.New, key)
-		_, _ = keyMAC.Write([]byte("kailopay/webhook-secret-box/v1"))
-		cipherKey = keyMAC.Sum(nil)
+	return newWebhookSecretBox(key, nil)
+}
+
+// NewWebhookSecretBoxWithPrevious supports key rotation by accepting a
+// previous root key for decryption while encrypting with the current one.
+func NewWebhookSecretBoxWithPrevious(key, previous []byte) (*WebhookSecretBox, error) {
+	return newWebhookSecretBox(key, previous)
+}
+
+func newWebhookSecretBox(key, previous []byte) (*WebhookSecretBox, error) {
+	if len(key) < 32 {
+		return nil, errors.New("webhook secret encryption key must be at least 32 bytes")
 	}
-	block, err := aes.NewCipher(cipherKey)
+	aead, err := webhookSecretAEAD(key)
+	if err != nil {
+		return nil, err
+	}
+	box := &WebhookSecretBox{aead: aead}
+	if len(previous) >= 32 {
+		if oldAEAD, oldErr := webhookSecretAEAD(previous); oldErr == nil {
+			box.previous = append(box.previous, oldAEAD)
+		}
+	}
+	return box, nil
+}
+
+func webhookSecretAEAD(key []byte) (cipher.AEAD, error) {
+	derived := make([]byte, 32)
+	reader := hkdf.New(sha256.New, key, []byte("kailopay/webhook-secret/salt/v1"), []byte(webhookSecretAAD))
+	if _, err := io.ReadFull(reader, derived); err != nil {
+		return nil, fmt.Errorf("deriving webhook secret key: %w", err)
+	}
+	block, err := aes.NewCipher(derived)
 	if err != nil {
 		return nil, fmt.Errorf("creating webhook secret cipher: %w", err)
 	}
-	aead, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, fmt.Errorf("creating webhook secret cipher mode: %w", err)
-	}
-	return &WebhookSecretBox{aead: aead}, nil
+	return cipher.NewGCM(block)
 }
 
 func (b *WebhookSecretBox) Protect(secret string) ([]byte, error) {
@@ -88,7 +116,7 @@ func (b *WebhookSecretBox) Protect(secret string) ([]byte, error) {
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, fmt.Errorf("generating webhook secret nonce: %w", err)
 	}
-	return b.aead.Seal(nonce, nonce, []byte(secret), nil), nil
+	return b.aead.Seal(nonce, nonce, []byte(secret), []byte(webhookSecretAAD)), nil
 }
 
 func (b *WebhookSecretBox) Unprotect(protected []byte) (string, error) {
@@ -99,11 +127,19 @@ func (b *WebhookSecretBox) Unprotect(protected []byte) (string, error) {
 	if len(protected) <= nonceSize {
 		return "", errors.New("webhook secret reference is invalid")
 	}
-	secret, err := b.aead.Open(nil, protected[:nonceSize], protected[nonceSize:], nil)
-	if err != nil {
-		return "", errors.New("webhook secret reference cannot be opened")
+	if secret, err := b.aead.Open(nil, protected[:nonceSize], protected[nonceSize:], []byte(webhookSecretAAD)); err == nil {
+		return string(secret), nil
 	}
-	return string(secret), nil
+	// Legacy ciphertext (pre-AAD) or rotated key.
+	if secret, err := b.aead.Open(nil, protected[:nonceSize], protected[nonceSize:], nil); err == nil {
+		return string(secret), nil
+	}
+	for _, previous := range b.previous {
+		if secret, err := previous.Open(nil, protected[:nonceSize], protected[nonceSize:], []byte(webhookSecretAAD)); err == nil {
+			return string(secret), nil
+		}
+	}
+	return "", errors.New("webhook secret reference cannot be opened")
 }
 
 // BuildWebhookSignature signs the exact bytes sent over the wire. Consumers
