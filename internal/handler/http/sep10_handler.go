@@ -30,6 +30,10 @@ func (h *SEP10Handler) Challenge(c *gin.Context) {
 		h.writeError(c, "creating SEP-10 challenge", usecase.ErrSEP10InvalidAccount)
 		return
 	}
+	if err := h.service.AuthorizeChallenge(c.Request.Context(), c.GetHeader("Authorization"), account, memo); err != nil {
+		h.writeError(c, "authorizing SEP-10 challenge request", err)
+		return
+	}
 	view, err := h.service.Challenge(c.Request.Context(), account, memo)
 	if err != nil {
 		h.writeError(c, "creating SEP-10 challenge", err)
@@ -85,7 +89,7 @@ func sep10ErrorMapping(err error) (string, int) {
 	switch {
 	case errors.Is(err, usecase.ErrSEP10InvalidAccount), errors.Is(err, usecase.ErrSEP10InvalidChallenge),
 		errors.Is(err, usecase.ErrSEP10ChallengeExpired), errors.Is(err, usecase.ErrSEP10AccountMismatch),
-		errors.Is(err, usecase.ErrSEP10MemoInconsistent):
+		errors.Is(err, usecase.ErrSEP10MemoInconsistent), errors.Is(err, usecase.ErrSEP10InvalidAuthHeader):
 		return "INVALID_REQUEST", http.StatusBadRequest
 	case errors.Is(err, usecase.ErrSEP10ChallengeConsumed):
 		return "CHALLENGE_REPLAYED", http.StatusBadRequest

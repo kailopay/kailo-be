@@ -26,7 +26,7 @@ var integrationTables = []string{
 	"developer_wallets", "order_financials",
 	"webhook_attempts", "webhook_events", "webhook_endpoints", "kyc_provider_events", "kyc_inquiries", "outbox_messages",
 	"idempotency_records", "stellar_transactions", "gateway_events", "payment_checkouts",
-	"sep24_transactions", "order_events", "treasury_reservations", "treasury_accounts", "orders", "api_keys",
+	"sep24_transactions", "sep10_challenges", "order_events", "treasury_reservations", "treasury_accounts", "orders", "api_keys",
 	"api_clients", "retail_sessions", "auth_transactions", "user_identities", "users",
 }
 

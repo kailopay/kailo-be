@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"github.com/febry3/kailopay-be/internal/entity"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
+	"github.com/stellar/go-stellar-sdk/keypair"
 )
 
 var (
@@ -29,6 +31,7 @@ var (
 	ErrSEP10InvalidToken      = errors.New("invalid sep-10 token")
 	ErrSEP10ChallengeNotFound = errors.New("sep-10 challenge not found")
 	ErrSEP10MemoInconsistent  = errors.New("sep-10 shared account memo is inconsistent")
+	ErrSEP10InvalidAuthHeader = errors.New("invalid sep-10 authorization header")
 )
 
 // SEP10Principal identifies the Stellar account authenticated by a SEP-10
@@ -95,14 +98,19 @@ type SEP10ServiceConfig struct {
 	TokenIssuer   string
 	TokenAudience string
 	TokenSecret   string
-	Now           func() time.Time
-	NewID         func() (string, error)
+	// WebAuthEndpoint is the public GET/POST authentication URL used to bind
+	// the optional Ed25519-signed Authorization header. It defaults to the
+	// token issuer plus /auth.
+	WebAuthEndpoint string
+	Now             func() time.Time
+	NewID           func() (string, error)
 }
 
 type SEP10Service interface {
 	Challenge(ctx context.Context, account, memo string) (SEP10ChallengeView, error)
 	Exchange(ctx context.Context, signedChallenge string) (SEP10TokenView, error)
 	Authenticate(ctx context.Context, token string) (SEP10Principal, error)
+	AuthorizeChallenge(ctx context.Context, authorization, account, memo string) error
 }
 
 type SEP10Usecase struct {
@@ -267,6 +275,73 @@ func (s *SEP10Usecase) Authenticate(ctx context.Context, token string) (SEP10Pri
 		return SEP10Principal{}, ErrSEP10InvalidToken
 	}
 	return SEP10Principal{Account: claims.Account, Memo: claims.Memo, TokenID: claims.ID}, nil
+}
+
+func (s *SEP10Usecase) AuthorizeChallenge(ctx context.Context, authorization, account, memo string) error {
+	_ = ctx
+	authorization = strings.TrimSpace(authorization)
+	if authorization == "" {
+		return nil
+	}
+	const bearer = "bearer "
+	if len(authorization) < len(bearer) || !strings.EqualFold(authorization[:len(bearer)], bearer) {
+		return ErrSEP10InvalidAuthHeader
+	}
+	token := strings.TrimSpace(authorization[len(bearer):])
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 || len(token) > 8192 {
+		return ErrSEP10InvalidAuthHeader
+	}
+	headerBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return ErrSEP10InvalidAuthHeader
+	}
+	var header struct {
+		Algorithm string `json:"alg"`
+	}
+	if err := json.Unmarshal(headerBytes, &header); err != nil || header.Algorithm != string(jose.EdDSA) {
+		return ErrSEP10InvalidAuthHeader
+	}
+	if !strings.HasPrefix(account, "G") {
+		return ErrSEP10InvalidAuthHeader
+	}
+	key, err := keypair.ParseAddress(account)
+	if err != nil {
+		return ErrSEP10InvalidAuthHeader
+	}
+	signature, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil || key.Verify([]byte(parts[0]+"."+parts[1]), signature) != nil {
+		return ErrSEP10InvalidAuthHeader
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return ErrSEP10InvalidAuthHeader
+	}
+	var claims struct {
+		IssuedAt        jwt.NumericDate `json:"iat"`
+		Expiry          jwt.NumericDate `json:"exp"`
+		Account         string          `json:"account"`
+		Memo            string          `json:"memo"`
+		WebAuthEndpoint string          `json:"web_auth_endpoint"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return ErrSEP10InvalidAuthHeader
+	}
+	now := s.config.Now().UTC()
+	if claims.Expiry.Time().IsZero() || !now.Before(claims.Expiry.Time()) ||
+		claims.IssuedAt.Time().After(now.Add(30*time.Second)) ||
+		claims.Account != account || strings.TrimSpace(claims.Memo) != strings.TrimSpace(memo) ||
+		strings.TrimRight(claims.WebAuthEndpoint, "/") != s.webAuthEndpoint() {
+		return ErrSEP10InvalidAuthHeader
+	}
+	return nil
+}
+
+func (s *SEP10Usecase) webAuthEndpoint() string {
+	if endpoint := strings.TrimSpace(s.config.WebAuthEndpoint); endpoint != "" {
+		return strings.TrimRight(endpoint, "/")
+	}
+	return strings.TrimRight(s.config.TokenIssuer, "/") + "/auth"
 }
 
 type sep10TokenClaims struct {

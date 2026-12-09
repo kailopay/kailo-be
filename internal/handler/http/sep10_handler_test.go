@@ -29,6 +29,10 @@ func (f sep10HandlerServiceFake) Authenticate(context.Context, string) (usecase.
 	return usecase.SEP10Principal{}, f.err
 }
 
+func (f sep10HandlerServiceFake) AuthorizeChallenge(context.Context, string, string, string) error {
+	return f.err
+}
+
 func TestSEP10HandlerReturnsProtocolChallengeAndTokenShapes(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	handler := NewSEP10Handler(sep10HandlerServiceFake{

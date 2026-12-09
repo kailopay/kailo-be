@@ -3,11 +3,13 @@ package usecase
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/febry3/kailopay-be/internal/entity"
+	"github.com/stellar/go-stellar-sdk/keypair"
 )
 
 type sep10SignerFake struct {
@@ -251,5 +253,48 @@ func TestSEP10ExchangeAndTokenIncludeSharedAccountMemo(t *testing.T) {
 	}
 	if principal.Subject() != "GACCOUNT:77" || principal.Memo != "77" {
 		t.Fatalf("principal = %+v, subject = %q", principal, principal.Subject())
+	}
+}
+
+func sep10TestKey(t *testing.T, seed string) *keypair.Full {
+	t.Helper()
+	var raw [32]byte
+	copy(raw[:], []byte(seed))
+	key, err := keypair.FromRawSeed(raw)
+	if err != nil {
+		t.Fatalf("FromRawSeed() error = %v", err)
+	}
+	return key
+}
+
+func TestSEP10AuthorizeChallengeVerifiesEdDSAAuthorizationHeader(t *testing.T) {
+	now := time.Date(2026, 9, 22, 12, 0, 0, 0, time.UTC)
+	signer := &sep10SignerFake{}
+	service := newSEP10TestService(t, signer, &sep10ChallengeRepositoryFake{}, &now, "sep10")
+	key := sep10TestKey(t, "sep10-auth-header-seed")
+
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"EdDSA"}`))
+	payloadJSON, err := json.Marshal(map[string]any{
+		"iat": now.Unix(), "exp": now.Add(time.Minute).Unix(), "account": key.Address(),
+		"memo": "42", "web_auth_endpoint": "https://kailopay.test/auth",
+	})
+	if err != nil {
+		t.Fatalf("marshal claims: %v", err)
+	}
+	payload := base64.RawURLEncoding.EncodeToString(payloadJSON)
+	signature, err := key.Sign([]byte(header + "." + payload))
+	if err != nil {
+		t.Fatalf("Sign() error = %v", err)
+	}
+	authorization := "Bearer " + header + "." + payload + "." + base64.RawURLEncoding.EncodeToString(signature)
+
+	if err := service.AuthorizeChallenge(context.Background(), authorization, key.Address(), "42"); err != nil {
+		t.Fatalf("AuthorizeChallenge() error = %v", err)
+	}
+	if err := service.AuthorizeChallenge(context.Background(), authorization, key.Address(), "43"); !errors.Is(err, ErrSEP10InvalidAuthHeader) {
+		t.Fatalf("AuthorizeChallenge(memo mismatch) error = %v", err)
+	}
+	if err := service.AuthorizeChallenge(context.Background(), authorization[:len(authorization)-2]+"AA", key.Address(), "42"); !errors.Is(err, ErrSEP10InvalidAuthHeader) {
+		t.Fatalf("AuthorizeChallenge(tampered) error = %v", err)
 	}
 }
