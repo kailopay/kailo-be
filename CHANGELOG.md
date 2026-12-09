@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased — portfolio hardening
+
+- SEP-10: on-chain threshold verification, muxed/memo accounts, dedicated HKDF
+  JWT key with `kid`, EdDSA Authorization header, and optional `client_domain`
+  with an SSRF-safe `stellar.toml` fetch.
+- SEP-24: one-time browser token, scoped HttpOnly/SameSite cookie, CSRF/origin
+  checks, atomic quote consumption, protocol `/info`, status mapping, and
+  transaction projections.
+- SEP-38: `context` and delivery-method validation, 201 quote responses,
+  `total_price`/`fee`, retrievable expired quotes, and federation memo/CORS rules.
+- Crypto: purpose-scoped HKDF keys, AES-GCM AAD and previous-key rotation,
+  bounded Argon2, mandatory webhook secret box, and secret-rotation docs.
+- Settlement: dynamic capped fees, per-source advisory locks, hash-before-submit
+  reconciliation, and checkout reconciliation by provider reference.
+- Deployment: verified database TLS, `__Host-` cookies, security headers, Fetch
+  Metadata, rate limits, fail-closed payout port, read-only containers,
+  govulncheck, and module inventory.
+- SDK: KXLM/legacy XLM decoding, corrected SEP-24 shapes, OpenAPI drift gate, and
+  an SDK-vs-backend smoke check.
+
 ## v0.1.0 — 2026-09-30
 
 KailoPay sandbox/testnet release. This version is for demonstrations and

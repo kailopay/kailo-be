@@ -30,6 +30,58 @@ See the [completion report draft](documentations/backend/COMPLETION-REPORT-DRAFT
 for test status, evidence links, and remaining SOW acceptance items. See the
 [v0.1.0 release notes](CHANGELOG.md) for the sandbox scope and limitations.
 
+## Problem and scope
+
+KailoPay is a sandbox/testnet payments anchor: users pay IDR through Xendit's
+sandbox checkout, receive KXLM on Stellar testnet, and can off-ramp by sending
+KXLM back to a deposit account. It demonstrates correct idempotency, settlement
+fencing, reconciliation, SEP-10/24/38 interoperability, and explicit failure
+handling. It never moves real money.
+
+## Architecture
+
+The backend is a modular monolith: Gin handlers call use cases, use cases depend
+on narrow repository/network ports, and adapters implement Xendit, Persona,
+Horizon, MinIO, and email. PostgreSQL is the coordination point for treasury
+reservations, idempotency records, settlement outbox rows, and audit events. A
+separate worker leases outbox rows and reconciles Stellar and webhook effects.
+
+See [BACKEND-ARCHITECTURE.md](documentations/backend/BACKEND-ARCHITECTURE.md)
+and [DEEP-DIVES.md](documentations/backend/DEEP-DIVES.md).
+
+## Verification
+
+```sh
+gofmt -l . && go vet ./... && go build ./... && go test ./... -count=1
+TEST_DATABASE_DSN='postgres://…/kailopay_test' go test ./internal/repository/
+cd e2e && pnpm test:e2e
+```
+
+The full ticket-to-test mapping is in
+[TEST-MATRIX.md](documentations/backend/TEST-MATRIX.md). The read-only reviewer
+walkthrough is [scripts/demo.sh](scripts/demo.sh) and [DEMO.md](documentations/backend/DEMO.md).
+
+## Key decisions
+
+- Versioned SQL migrations are the schema authority; no AutoMigrate path.
+- Treasury inventory, order creation, and idempotency are one transaction.
+- Settlement persists the signed hash before submission and reconciles unknown
+  outcomes instead of retrying blindly.
+- Per-source advisory locks serialize sequence use; dynamic fees are capped.
+- SEP-10 verifies on-chain thresholds, muxed/memo accounts, and optional
+  client_domain signatures.
+- SEP-24 uses a one-time browser token, CSRF/origin checks, and atomic quote
+  consumption.
+
+## Limitations and next steps
+
+- Stellar testnet only; sandbox Xendit/Persona credentials; no real fiat.
+- Issuer and treasury share an account in the sandbox topology; production needs
+  separate multi-signer accounts and a real `PayoutGateway` adapter.
+- The authenticated SEP-24 round-trip needs a funded testnet account and is not
+  in the CI e2e job.
+- Remaining hardening work is tracked in `../.scratch/portfolio-hardening`.
+
 ## Layout minimum
 
 ```text
