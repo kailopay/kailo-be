@@ -54,11 +54,28 @@ func TestDepositScannerExpireDepositsWithoutRepositoryIsNoOp(t *testing.T) {
 
 type depositScanSourceFake struct {
 	candidates []OrderView
+	cursor     string
 }
 
 func (f *depositScanSourceFake) FindDepositCandidates(context.Context, string, int) ([]OrderView, error) {
 	return f.candidates, nil
 }
+
+func (f *depositScanSourceFake) FindPendingDepositByMemo(_ context.Context, _ string, memo string) (OrderView, bool, error) {
+	for _, c := range f.candidates {
+		expected := c.StellarMemo
+		if expected == "" {
+			expected = OfframpDepositMemo(c.ID)
+		}
+		if expected == memo {
+			return c, true, nil
+		}
+	}
+	return OrderView{}, false, nil
+}
+
+func (f *depositScanSourceFake) GetDepositScanCursor(context.Context, string) (string, error) { return f.cursor, nil }
+func (f *depositScanSourceFake) SaveDepositScanCursor(_ context.Context, _ string, cursor string) error { f.cursor = cursor; return nil }
 
 type depositPaymentsFake struct {
 	payments []ObservedPayment
@@ -69,8 +86,8 @@ func (f *depositPaymentsFake) RecentPayments(context.Context, string, int) ([]Ob
 }
 
 type depositSinkFake struct {
-	received []string
-	invalid  []struct {
+	received        []string
+	reconciliations []struct {
 		orderID string
 		hash    string
 		reason  string
@@ -82,12 +99,12 @@ func (f *depositSinkFake) RecordAssetReceived(_ context.Context, orderID string,
 	return nil
 }
 
-func (f *depositSinkFake) RecordAssetInvalid(_ context.Context, orderID, hash, reason string) error {
-	f.invalid = append(f.invalid, struct {
+func (f *depositSinkFake) RecordDepositReconciliation(_ context.Context, orderID string, payment ObservedPayment, reason string) error {
+	f.reconciliations = append(f.reconciliations, struct {
 		orderID string
 		hash    string
 		reason  string
-	}{orderID: orderID, hash: hash, reason: reason})
+	}{orderID: orderID, hash: payment.TransactionHash, reason: reason})
 	return nil
 }
 
@@ -113,8 +130,8 @@ func TestDepositScannerRequiresTransactionHashAndKeepsMismatchCorrelation(t *tes
 	if matched != 1 || len(sink.received) != 1 || sink.received[0] != "order-valid" {
 		t.Fatalf("matched=%d received=%v, want one valid deposit", matched, sink.received)
 	}
-	if len(sink.invalid) != 1 || sink.invalid[0].orderID != "order-mismatch" || sink.invalid[0].hash != "hash-mismatch" {
-		t.Fatalf("invalid=%+v, want mismatch order and hash", sink.invalid)
+	if len(sink.reconciliations) != 1 || sink.reconciliations[0].orderID != "order-mismatch" || sink.reconciliations[0].hash != "hash-mismatch" {
+		t.Fatalf("reconciliations=%+v, want mismatch order and hash recorded for reconciliation", sink.reconciliations)
 	}
 }
 

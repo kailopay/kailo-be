@@ -33,5 +33,6 @@ func MigrationModels() []any {
 		&entity.KYCProviderEvent{},
 		&entity.OrderFinancial{},
 		&entity.DeveloperWallet{},
+		&entity.OfframpReconciliationRecord{},
 	}
 }

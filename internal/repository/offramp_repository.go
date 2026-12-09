@@ -117,11 +117,32 @@ func (r *OfframpRepository) CreateOfframp(ctx context.Context, record usecase.Of
 
 // FindDepositCandidates returns asset_pending orders for the deposit account
 // whose window has not expired, oldest first.
+const depositExpiryGraceWindow = 30 * time.Second
+
+func (r *OfframpRepository) FindPendingDepositByMemo(ctx context.Context, depositAccount, memo string) (usecase.OrderView, bool, error) {
+	var row entity.OrderRecord
+	err := r.db.WithContext(ctx).
+		Where("direction = ? AND status = ? AND stellar_source = ? AND stellar_memo = ? AND (expires_at IS NULL OR expires_at > ?)",
+			"offramp", entity.OrderStatusAssetPending, depositAccount, memo, time.Now().UTC().Add(-depositExpiryGraceWindow)).
+		Order("created_at").First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return usecase.OrderView{}, false, nil
+	}
+	if err != nil {
+		return usecase.OrderView{}, false, fmt.Errorf("finding pending off-ramp by memo: %w", err)
+	}
+	view, err := r.orderView(ctx, row)
+	if err != nil {
+		return usecase.OrderView{}, false, err
+	}
+	return view, true, nil
+}
+
 func (r *OfframpRepository) FindDepositCandidates(ctx context.Context, depositAccount string, limit int) ([]usecase.OrderView, error) {
 	var rows []entity.OrderRecord
 	err := r.db.WithContext(ctx).
 		Where("direction = ? AND status = ? AND stellar_source = ? AND (expires_at IS NULL OR expires_at > ?)",
-			"offramp", entity.OrderStatusAssetPending, depositAccount, time.Now().UTC()).
+			"offramp", entity.OrderStatusAssetPending, depositAccount, time.Now().UTC().Add(-depositExpiryGraceWindow)).
 		Order("created_at").Limit(limit).Find(&rows).Error
 	if err != nil {
 		return nil, fmt.Errorf("finding deposit candidates: %w", err)
@@ -148,9 +169,11 @@ func (r *OfframpRepository) ExpirePendingDeposits(ctx context.Context, now time.
 	expired := 0
 	err := r.tx.do(ctx, func(tx *gorm.DB) error {
 		var orders []entity.OrderRecord
+		// Apply a ledger-finality grace window so near-expiry deposits can still be scanned.
+		cutoff := now.Add(-depositExpiryGraceWindow)
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 			Where("direction = ? AND status = ? AND expires_at IS NOT NULL AND expires_at <= ?",
-				"offramp", entity.OrderStatusAssetPending, now).
+				"offramp", entity.OrderStatusAssetPending, cutoff).
 			Order("expires_at").Limit(limit).Find(&orders).Error; err != nil {
 			return fmt.Errorf("finding expired off-ramp orders: %w", err)
 		}
@@ -254,9 +277,49 @@ func validateObservedDeposit(order entity.OrderRecord, payment usecase.ObservedP
 	if order.Direction != "offramp" || order.StellarSource == nil || order.StellarMemo == nil ||
 		payment.TransactionHash == "" || payment.To != *order.StellarSource ||
 		payment.AssetCode != order.AssetCode || payment.AssetIssuer != order.AssetIssuer ||
-		payment.Amount != entity.Stroops(order.AssetAmountStroops) || payment.Memo != *order.StellarMemo ||
-		payment.LedgerAt.IsZero() {
+		payment.Memo != *order.StellarMemo || payment.LedgerAt.IsZero() {
 		return errInvalidDepositPayment
+	}
+	if !amountWithinSEP24Tolerance(payment.Amount, entity.Stroops(order.AssetAmountStroops)) {
+		return errInvalidDepositPayment
+	}
+	if order.ExpiresAt != nil && payment.LedgerAt.After(*order.ExpiresAt) {
+		return errInvalidDepositPayment
+	}
+	return nil
+}
+
+func amountWithinSEP24Tolerance(actual, expected entity.Stroops) bool {
+	if actual <= 0 || expected <= 0 {
+		return false
+	}
+	lower := (int64(expected) * 90) / 100
+	upper := (int64(expected) * 110) / 100
+	return int64(actual) >= lower && int64(actual) <= upper
+}
+
+// RecordDepositReconciliation records a correlated but mismatched/dust deposit
+// without changing the order state so valid deposits can still be matched.
+func (r *OfframpRepository) RecordDepositReconciliation(ctx context.Context, orderID string, payment usecase.ObservedPayment, reason string) error {
+	now := time.Now().UTC()
+	id, err := platform.NewID()
+	if err != nil {
+		return err
+	}
+	rec := entity.OfframpReconciliationRecord{
+		ID:              id,
+		OrderID:         strPtr(orderID),
+		TransactionHash: payment.TransactionHash,
+		Sender:          payment.From,
+		AssetCode:       payment.AssetCode,
+		AssetIssuer:     payment.AssetIssuer,
+		AmountStroops:   int64(payment.Amount),
+		Memo:            payment.Memo,
+		Reason:          reason,
+		CreatedAt:       now,
+	}
+	if err := r.db.WithContext(ctx).Create(&rec).Error; err != nil {
+		return fmt.Errorf("creating offramp reconciliation record: %w", err)
 	}
 	return nil
 }
@@ -700,3 +763,24 @@ func strPtr(value string) *string { return &value }
 func intPtr(value int) *int { return &value }
 
 var _ usecase.OfframpRepository = (*OfframpRepository)(nil)
+
+func (r *OfframpRepository) GetDepositScanCursor(ctx context.Context, account string) (string, error) {
+	var row struct{ Cursor string }
+	err := r.db.WithContext(ctx).Table("deposit_scan_cursors").Select("cursor").Where("account_id = ?", account).Take(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("loading deposit scan cursor: %w", err)
+	}
+	return row.Cursor, nil
+}
+
+func (r *OfframpRepository) SaveDepositScanCursor(ctx context.Context, account, cursor string) error {
+	now := time.Now().UTC()
+	return r.db.WithContext(ctx).Exec(`
+		INSERT INTO deposit_scan_cursors (account_id, cursor, updated_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT (account_id) DO UPDATE SET cursor = EXCLUDED.cursor, updated_at = EXCLUDED.updated_at
+	`, account, cursor, now).Error
+}
