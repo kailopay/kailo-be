@@ -237,8 +237,11 @@ func (s *SEP10Signer) VerifyChallenge(ctx context.Context, challenge string) (st
 			return "", "", "", nil, fmt.Errorf("resolving SEP-10 client domain: %w", err)
 		}
 		// The client domain key must sign, but it must not contribute weight to
-		// the wallet account threshold.
-		signers[clientSigningKey] = 0
+		// the wallet account threshold. Preserve an existing wallet weight if
+		// the same key is also an account signer.
+		if _, existing := signers[clientSigningKey]; !existing {
+			signers[clientSigningKey] = 0
+		}
 	}
 	signersFound, err := txnbuild.VerifyChallengeTxThreshold(
 		challenge, s.serverAccount, s.config.Network, s.config.WebAuthDomain,
