@@ -301,8 +301,9 @@ func TestSep24StatusCoversEveryInternalState(t *testing.T) {
 			continue
 		}
 		switch mapped {
-		case "pending_user_transfer_start", "pending_anchor", "pending_external",
-			"completed", "expired", "error":
+		case "incomplete", "pending_user_transfer_start", "pending_user_transfer_complete",
+			"pending_anchor", "pending_stellar", "pending_external",
+			"completed", "expired", "error", "refunded":
 		default:
 			t.Errorf("state %q mapped to unknown SEP status %q", status, mapped)
 		}

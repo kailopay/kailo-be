@@ -216,6 +216,33 @@ func (s *Sep24Usecase) GetTransaction(ctx context.Context, principal OrderPrinci
 	return s.transactionView(record, view)
 }
 
+// GetOrderTransaction projects an order under an interactive session's
+// transaction identifier. Interactive sessions keep their own durable ID and
+// resolve the order through the session row, avoiding a second mapping write
+// that can be lost after the order commits.
+func (s *Sep24Usecase) GetOrderTransaction(ctx context.Context, principal OrderPrincipal, orderID, transactionID, kind string) (Sep24TransactionView, error) {
+	if err := principal.Validate(); err != nil {
+		return Sep24TransactionView{}, ErrSEP24TransactionNotFound
+	}
+	orderID = strings.TrimSpace(orderID)
+	transactionID = strings.TrimSpace(transactionID)
+	if orderID == "" || transactionID == "" {
+		return Sep24TransactionView{}, ErrSEP24InvalidRequest
+	}
+	view, err := s.dependencies.Orders.Get(ctx, principal, orderID)
+	if errors.Is(err, ErrOrderNotFound) {
+		return Sep24TransactionView{}, ErrSEP24TransactionNotFound
+	}
+	if err != nil {
+		return Sep24TransactionView{}, fmt.Errorf("loading sep-24 order: %w", err)
+	}
+	status, ok := Sep24OrderStatus(view)
+	if !ok {
+		return Sep24TransactionView{}, ErrSEP24StatusUnavailable
+	}
+	return Sep24TransactionView{ID: transactionID, Kind: kind, Status: status, Order: view}, nil
+}
+
 func (s *Sep24Usecase) ListTransactions(ctx context.Context, principal OrderPrincipal, limit int) ([]Sep24TransactionView, error) {
 	if err := principal.Validate(); err != nil {
 		return []Sep24TransactionView{}, ErrSEP24TransactionNotFound
@@ -397,12 +424,14 @@ func sep24IdempotencyKey(kind, key string) string {
 func Sep24Status(status string) (string, bool) {
 	switch entity.OrderStatus(status) {
 	case entity.OrderStatusCreated:
-		return "pending_user_transfer_start", true
+		return "incomplete", true
 	case entity.OrderStatusPaymentPending, entity.OrderStatusAssetPending:
 		return "pending_user_transfer_start", true
 	case entity.OrderStatusPaymentConfirmed, entity.OrderStatusAssetReceived:
 		return "pending_anchor", true
-	case entity.OrderStatusStellarProcessing, entity.OrderStatusRetirementProcessing, entity.OrderStatusWithdrawalProcessing:
+	case entity.OrderStatusStellarProcessing, entity.OrderStatusRetirementProcessing:
+		return "pending_stellar", true
+	case entity.OrderStatusWithdrawalProcessing:
 		return "pending_external", true
 	case entity.OrderStatusCompleted:
 		return "completed", true

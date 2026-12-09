@@ -376,7 +376,14 @@ func NewRouter(logger *slog.Logger, health *HealthHandler, authHandler *AuthHand
 
 func protocolCORS(c *gin.Context) {
 	path := c.Request.URL.Path
-	protocol := path == "/auth" || path == "/federation" || path == "/.well-known/stellar.toml" || strings.HasPrefix(path, "/sep24") || strings.HasPrefix(path, "/sep38")
+	// The browser interactive hand-off is a first-party HTML flow. It must not
+	// be readable by arbitrary origins, so it is excluded from wildcard CORS.
+	interactive := strings.HasPrefix(path, "/sep24/interactive")
+	protocol := path == "/auth" || path == "/federation" || path == "/.well-known/stellar.toml" ||
+		strings.HasPrefix(path, "/sep24") || strings.HasPrefix(path, "/sep38")
+	if interactive {
+		protocol = false
+	}
 	if !protocol {
 		c.Next()
 		return

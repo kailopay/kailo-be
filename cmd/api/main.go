@@ -353,6 +353,8 @@ func run(ctx context.Context) error {
 		SigningKey:            sep10Signer.ServerAccount(),
 		DepositMinAmountMinor: cfg.Week1.Onramp.MinIDR,
 		DepositMaxAmountMinor: cfg.Week1.Onramp.MaxIDR,
+		CookieSecure:          cfg.Auth.CookieSecure,
+		AllowedOrigins:        cfg.HTTP.AllowedOrigins,
 	}
 	sep24Handler := httpapi.NewSep24Handler(sep24Service, sep24Config, appLogger)
 	sep24InteractiveRepository := repository.NewSEP24InteractiveRepository(db)

@@ -94,6 +94,11 @@ func (r *OfframpRepository) CreateOfframp(ctx context.Context, record usecase.Of
 		if err := createSandboxOrderFinancial(tx, order); err != nil {
 			return err
 		}
+		if record.QuoteID != "" {
+			if err := consumeSEP38Quote(tx, record.WalletAccount, record.QuoteID, record.CreatedAt); err != nil {
+				return err
+			}
+		}
 		if err := appendOrderEvent(tx, order.ID, 1, "order.created", "", string(entity.OrderStatusCreated), now); err != nil {
 			return err
 		}

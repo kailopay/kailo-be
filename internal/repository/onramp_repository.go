@@ -105,6 +105,11 @@ func (r *OnrampRepository) ReserveAndCreate(ctx context.Context, record usecase.
 		if err := createSandboxOrderFinancial(tx, order); err != nil {
 			return err
 		}
+		if record.QuoteID != "" {
+			if err := consumeSEP38Quote(tx, record.WalletAccount, record.QuoteID, record.CreatedAt); err != nil {
+				return err
+			}
+		}
 		reservationID, err := platform.NewID()
 		if err != nil {
 			return err

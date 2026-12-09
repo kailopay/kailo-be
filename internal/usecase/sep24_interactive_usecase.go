@@ -2,6 +2,7 @@ package usecase
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -73,6 +74,7 @@ type SEP24InteractiveRepository interface {
 	Create(ctx context.Context, session entity.SEP24InteractiveSession) error
 	FindByTransactionID(ctx context.Context, transactionID string) (entity.SEP24InteractiveSession, error)
 	FindByBrowserTokenHash(ctx context.Context, transactionID string, tokenHash []byte) (entity.SEP24InteractiveSession, error)
+	RotateBrowserToken(ctx context.Context, transactionID string, currentHash, nextHash []byte, now time.Time) error
 	LinkUser(ctx context.Context, transactionID, walletAccount, userID, sessionID, kycStatus string, now time.Time) error
 	Complete(ctx context.Context, transactionID, userID, orderID string, completedAt time.Time) error
 }
@@ -81,6 +83,7 @@ type Sep24InteractiveTransferService interface {
 	StartDeposit(ctx context.Context, command Sep24DepositCommand) (Sep24TransactionView, error)
 	StartWithdraw(ctx context.Context, command Sep24WithdrawCommand) (Sep24TransactionView, error)
 	GetTransaction(ctx context.Context, principal OrderPrincipal, transactionID string) (Sep24TransactionView, error)
+	GetOrderTransaction(ctx context.Context, principal OrderPrincipal, orderID, transactionID, kind string) (Sep24TransactionView, error)
 }
 
 type Sep24InteractiveKYC interface {
@@ -123,6 +126,7 @@ type Sep24InteractiveService interface {
 	Start(ctx context.Context, principal SEP10Principal, request Sep24InteractiveRequest) (Sep24InteractiveView, error)
 	Load(ctx context.Context, principal SEP10Principal, transactionID string) (Sep24InteractiveView, error)
 	LoadBrowser(ctx context.Context, transactionID, token string) (Sep24InteractiveView, error)
+	ExchangeBrowserToken(ctx context.Context, transactionID, token string) (Sep24InteractiveView, string, error)
 	Link(ctx context.Context, transactionID string, user AuthenticatedUser) (Sep24InteractiveView, error)
 	Complete(ctx context.Context, transactionID string, user AuthenticatedUser, input Sep24InteractiveCompletion) (Sep24TransactionView, error)
 }
@@ -266,6 +270,38 @@ func (s *Sep24InteractiveUsecase) LoadBrowser(ctx context.Context, transactionID
 	return s.loadView(ctx, session)
 }
 
+// ExchangeBrowserToken performs the one-time URL token hand-off. The URL
+// token is replaced by a freshly generated cookie token so replaying the URL
+// no longer authenticates the browser.
+func (s *Sep24InteractiveUsecase) ExchangeBrowserToken(ctx context.Context, transactionID, token string) (Sep24InteractiveView, string, error) {
+	transactionID = strings.TrimSpace(transactionID)
+	token = strings.TrimSpace(token)
+	if transactionID == "" || token == "" {
+		return Sep24InteractiveView{}, "", ErrSEP24InteractiveNotFound
+	}
+	currentHash := sha256.Sum256([]byte(token))
+	nextToken, err := s.browserToken()
+	if err != nil {
+		return Sep24InteractiveView{}, "", fmt.Errorf("generating SEP-24 cookie token: %w", err)
+	}
+	nextHash := sha256.Sum256([]byte(nextToken))
+	if err := s.dependencies.Sessions.RotateBrowserToken(ctx, transactionID, currentHash[:], nextHash[:], s.config.Now().UTC()); err != nil {
+		return Sep24InteractiveView{}, "", mapInteractiveRepositoryError(err)
+	}
+	session, err := s.dependencies.Sessions.FindByTransactionID(ctx, transactionID)
+	if err != nil {
+		return Sep24InteractiveView{}, "", mapInteractiveRepositoryError(err)
+	}
+	if err := s.ensureActive(session); err != nil {
+		return Sep24InteractiveView{}, "", err
+	}
+	view, err := s.loadView(ctx, session)
+	if err != nil {
+		return Sep24InteractiveView{}, "", err
+	}
+	return view, nextToken, nil
+}
+
 func (s *Sep24InteractiveUsecase) Link(ctx context.Context, transactionID string, user AuthenticatedUser) (Sep24InteractiveView, error) {
 	session, err := s.loadSession(ctx, transactionID)
 	if err != nil {
@@ -314,7 +350,7 @@ func (s *Sep24InteractiveUsecase) Complete(ctx context.Context, transactionID st
 		return Sep24TransactionView{}, ErrSEP24InteractiveUserMismatch
 	}
 	if session.OrderID != nil && strings.TrimSpace(*session.OrderID) != "" {
-		return s.dependencies.Transfers.GetTransaction(ctx, principal, session.TransactionID)
+		return s.dependencies.Transfers.GetOrderTransaction(ctx, principal, strings.TrimSpace(*session.OrderID), session.TransactionID, session.Kind)
 	}
 	if session.LinkedUserID == nil {
 		if _, err := s.Link(ctx, session.TransactionID, user); err != nil {
@@ -336,17 +372,16 @@ func (s *Sep24InteractiveUsecase) Complete(ctx context.Context, transactionID st
 	if strings.TrimSpace(request.IdempotencyKey) == "" {
 		request.IdempotencyKey = session.TransactionID
 	}
-	if request.QuoteID != "" {
-		if s.dependencies.Quotes == nil {
-			return Sep24TransactionView{}, ErrSEP24InvalidRequest
-		}
-		if err := s.dependencies.Quotes.Consume(ctx, SEP10Principal{Account: session.WalletAccount}, request.QuoteID); err != nil {
-			return Sep24TransactionView{}, err
-		}
+	if request.QuoteID != "" && s.dependencies.Quotes == nil {
+		return Sep24TransactionView{}, ErrSEP24InvalidRequest
 	}
 	var view Sep24TransactionView
 	switch session.Kind {
 	case Sep24KindDeposit:
+		destination := strings.TrimSpace(request.Account)
+		if destination == "" {
+			destination = session.WalletAccount
+		}
 		view, err = s.dependencies.Transfers.StartDeposit(ctx, Sep24DepositCommand{
 			Principal:      principal,
 			WalletAccount:  session.WalletAccount,
@@ -354,7 +389,7 @@ func (s *Sep24InteractiveUsecase) Complete(ctx context.Context, transactionID st
 			IdempotencyKey: request.IdempotencyKey,
 			AssetCode:      request.AssetCode,
 			AmountMinor:    request.AmountMinor,
-			Destination:    session.WalletAccount,
+			Destination:    destination,
 			Memo:           request.Memo,
 			PaymentMethod:  request.PaymentMethod,
 		})
@@ -383,10 +418,11 @@ func (s *Sep24InteractiveUsecase) Complete(ctx context.Context, transactionID st
 	}
 	if err := s.dependencies.Sessions.Complete(ctx, session.TransactionID, userID, view.ID, s.config.Now().UTC()); err != nil {
 		if errors.Is(err, ErrSEP24InteractiveCompleted) {
-			return s.dependencies.Transfers.GetTransaction(ctx, principal, session.TransactionID)
+			return s.dependencies.Transfers.GetOrderTransaction(ctx, principal, view.ID, session.TransactionID, session.Kind)
 		}
 		return Sep24TransactionView{}, mapInteractiveRepositoryError(err)
 	}
+	view.ID = session.TransactionID
 	return view, nil
 }
 
@@ -405,7 +441,7 @@ func (s *Sep24InteractiveUsecase) loadCompleted(ctx context.Context, session ent
 	if session.LinkedUserID == nil || strings.TrimSpace(*session.LinkedUserID) != principal.OwnerUserID {
 		return Sep24TransactionView{}, ErrSEP24InteractiveUserMismatch
 	}
-	return s.dependencies.Transfers.GetTransaction(ctx, principal, session.TransactionID)
+	return s.dependencies.Transfers.GetOrderTransaction(ctx, principal, strings.TrimSpace(*session.OrderID), session.TransactionID, session.Kind)
 }
 
 func (s *Sep24InteractiveUsecase) loadSession(ctx context.Context, transactionID string) (entity.SEP24InteractiveSession, error) {
@@ -427,7 +463,7 @@ func (s *Sep24InteractiveUsecase) loadView(ctx context.Context, session entity.S
 	view := s.view(session, "")
 	if session.OrderID != nil && strings.TrimSpace(*session.OrderID) != "" && session.LinkedUserID != nil && session.LinkedSessionID != nil {
 		principal := OrderPrincipal{Kind: OrderPrincipalRetailSession, OwnerUserID: strings.TrimSpace(*session.LinkedUserID), SessionID: strings.TrimSpace(*session.LinkedSessionID)}
-		transaction, err := s.dependencies.Transfers.GetTransaction(ctx, principal, session.TransactionID)
+		transaction, err := s.dependencies.Transfers.GetOrderTransaction(ctx, principal, strings.TrimSpace(*session.OrderID), session.TransactionID, session.Kind)
 		if err != nil {
 			return Sep24InteractiveView{}, err
 		}
@@ -474,6 +510,21 @@ func (s *Sep24InteractiveUsecase) view(session entity.SEP24InteractiveSession, t
 	return view
 }
 
+// InteractiveCSRFToken derives a per-session CSRF token from the browser
+// token. Nothing extra is persisted: the token cannot be produced without the
+// HttpOnly cookie value, so it is bound to the session rather than the form.
+func (s *Sep24InteractiveUsecase) InteractiveCSRFToken(transactionID, token string) string {
+	transactionID = strings.TrimSpace(transactionID)
+	token = strings.TrimSpace(token)
+	if transactionID == "" || token == "" {
+		return ""
+	}
+	key := sha256.Sum256([]byte("kailopay/sep24-csrf/v1:" + token))
+	mac := hmac.New(sha256.New, key[:])
+	mac.Write([]byte(transactionID))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
 func (s *Sep24InteractiveUsecase) browserToken() (string, error) {
 	buffer := make([]byte, 32)
 	if _, err := io.ReadFull(s.config.Random, buffer); err != nil {
@@ -497,17 +548,15 @@ func normalizeInteractiveRequest(account string, request Sep24InteractiveRequest
 	if request.Kind != Sep24KindDeposit && request.Kind != Sep24KindWithdraw || request.AssetCode != KXLMAssetCode {
 		return Sep24InteractiveRequest{}, ErrSEP24InvalidRequest
 	}
-	if request.IdempotencyKey == "" {
-		request.IdempotencyKey = "sep24-interactive-" + account
-	}
 	if request.Kind == Sep24KindDeposit {
 		if request.AmountMinor <= 0 && request.QuoteID == "" {
 			return Sep24InteractiveRequest{}, ErrSEP24InvalidRequest
 		}
-		if request.Account != "" && request.Account != account {
-			return Sep24InteractiveRequest{}, ErrSEP24InteractiveWalletMismatch
+		if request.Account == "" {
+			request.Account = account
+		} else if !validClassicAccount(request.Account) {
+			return Sep24InteractiveRequest{}, ErrSEP24InvalidRequest
 		}
-		request.Account = account
 	} else if request.AssetAmount == "" && request.QuoteID == "" {
 		return Sep24InteractiveRequest{}, ErrSEP24InvalidRequest
 	}

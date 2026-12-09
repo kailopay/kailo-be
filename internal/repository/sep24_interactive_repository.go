@@ -50,6 +50,25 @@ func (r *SEP24InteractiveRepository) FindByBrowserTokenHash(ctx context.Context,
 	return session, nil
 }
 
+// RotateBrowserToken exchanges a one-time URL token for a cookie token. The
+// update is conditional on the current hash so a replayed URL cannot mint a
+// second browser session.
+func (r *SEP24InteractiveRepository) RotateBrowserToken(ctx context.Context, transactionID string, currentHash, nextHash []byte, now time.Time) error {
+	result := r.db.WithContext(ctx).Model(&entity.SEP24InteractiveSession{}).
+		Where("transaction_id = ? AND browser_token_hash = ? AND completed_at IS NULL", transactionID, currentHash).
+		Updates(map[string]any{"browser_token_hash": nextHash, "updated_at": now.UTC()})
+	if result.Error != nil {
+		if isUniqueViolation(result.Error) {
+			return usecase.ErrSEP24InteractiveConflict
+		}
+		return fmt.Errorf("rotating SEP-24 browser token: %w", result.Error)
+	}
+	if result.RowsAffected != 1 {
+		return usecase.ErrSEP24InteractiveNotFound
+	}
+	return nil
+}
+
 func (r *SEP24InteractiveRepository) LinkUser(ctx context.Context, transactionID, walletAccount, userID, sessionID, kycStatus string, now time.Time) error {
 	result := r.db.WithContext(ctx).Model(&entity.SEP24InteractiveSession{}).
 		Where("transaction_id = ? AND wallet_account = ? AND (linked_user_id IS NULL OR linked_user_id = ?)", transactionID, walletAccount, userID).

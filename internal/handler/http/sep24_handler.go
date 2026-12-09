@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"errors"
 	"html/template"
 	"log/slog"
@@ -31,6 +32,8 @@ type Sep24Config struct {
 	SigningKey            string
 	DepositMinAmountMinor int64
 	DepositMaxAmountMinor int64
+	CookieSecure          bool
+	AllowedOrigins        []string
 }
 
 type Sep24Service interface {
@@ -128,14 +131,14 @@ func (h *Sep24Handler) Info(c *gin.Context) {
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"deposit": gin.H{usecase.KXLMAssetCode: gin.H{
-			"enabled": true, "min_amount": depositMin, "max_amount": depositMax,
-			"amount_unit": "idr_minor", "fiat_currency": usecase.IDRCurrency,
+			"enabled": true, "min_amount": strconv.FormatInt(depositMin, 10),
+			"max_amount": strconv.FormatInt(depositMax, 10),
+			"fee_fixed":  0, "fee_percent": 0,
 		}},
 		"withdraw": gin.H{usecase.KXLMAssetCode: gin.H{
-			"enabled": true, "min_amount": 1, "max_amount": 100000,
-			"amount_unit": usecase.KXLMAssetCode, "fiat_currency": usecase.IDRCurrency,
+			"enabled": true, "min_amount": "1", "max_amount": "100000",
+			"fee_fixed": 0, "fee_percent": 0,
 		}},
-		"fee": gin.H{usecase.KXLMAssetCode: gin.H{"type": "none"}},
 	})
 }
 
@@ -155,12 +158,19 @@ func (h *Sep24Handler) Deposit(c *gin.Context) {
 		h.writeError(c, "starting SEP-24 deposit", usecase.ErrSEP24InvalidRequest)
 		return
 	}
+	if !h.assetIssuerMatches(c) {
+		h.writeError(c, "starting SEP-24 deposit", usecase.ErrSEP24InvalidRequest)
+		return
+	}
+	destination := sep24FormValue(c, "account")
 	view, err := h.service.StartDeposit(c.Request.Context(), usecase.Sep24DepositCommand{
 		Principal:      principal,
+		WalletAccount:  destination,
+		QuoteID:        sep24FormValue(c, "quote_id"),
 		IdempotencyKey: c.GetHeader("Idempotency-Key"),
 		AssetCode:      sep24AssetCode(c),
 		AmountMinor:    entity.IDR(amount),
-		Destination:    sep24FormValue(c, "account"),
+		Destination:    destination,
 		Memo:           sep24FormValue(c, "memo"),
 		PaymentMethod:  entity.PaymentMethod(sep24FormValue(c, "payment_method")),
 	})
@@ -179,8 +189,14 @@ func (h *Sep24Handler) Withdraw(c *gin.Context) {
 		writeAuthError(c, http.StatusUnauthorized)
 		return
 	}
+	if !h.assetIssuerMatches(c) {
+		h.writeError(c, "starting SEP-24 withdrawal", usecase.ErrSEP24InvalidRequest)
+		return
+	}
 	view, err := h.service.StartWithdraw(c.Request.Context(), usecase.Sep24WithdrawCommand{
 		Principal:        principal,
+		WalletAccount:    sep24FormValue(c, "account"),
+		QuoteID:          sep24FormValue(c, "quote_id"),
 		IdempotencyKey:   c.GetHeader("Idempotency-Key"),
 		AssetCode:        sep24AssetCode(c),
 		AssetAmount:      sep24FormValue(c, "amount"),
@@ -393,13 +409,26 @@ func (h *Sep24Handler) InteractiveComplete(c *gin.Context) {
 		writeAuthError(c, http.StatusUnauthorized)
 		return
 	}
+	if !h.interactiveRequestAllowed(c) {
+		h.writeError(c, "completing SEP-24 interactive transaction", usecase.ErrSEP24InvalidRequest)
+		return
+	}
+	cookieToken, ok := h.interactiveCookieToken(c)
+	if !ok || !h.csrfTokenValid(c, cookieToken) {
+		writeAuthError(c, http.StatusForbidden)
+		return
+	}
 	user, ok := h.currentInteractiveUser(c)
 	if !ok {
 		if wantsJSON(c) {
 			writeAuthError(c, http.StatusUnauthorized)
 			return
 		}
-		h.writeInteractiveHTML(c, usecase.Sep24InteractiveView{ID: strings.TrimSpace(c.Param("id"))}, "Sign in to KailoPay to continue.", false)
+		h.writeInteractiveHTML(c, usecase.Sep24InteractiveView{ID: strings.TrimSpace(c.Param("id"))}, "Sign in to KailoPay to continue.", false, "")
+		return
+	}
+	if _, err := h.interactive.Link(c.Request.Context(), c.Param("id"), user); err != nil {
+		h.writeError(c, "linking SEP-24 interactive session", err)
 		return
 	}
 	input := usecase.Sep24InteractiveCompletion{DestinationToken: sep24FormValue(c, "destination_token")}
@@ -416,43 +445,58 @@ func (h *Sep24Handler) InteractiveComplete(c *gin.Context) {
 		})
 		return
 	}
-	h.writeInteractiveHTML(c, usecase.Sep24InteractiveView{ID: view.ID, Kind: view.Kind, Status: view.Status, KYCStatus: string(usecase.KYCStatusApproved)}, "The transaction has been linked. This is a Stellar testnet sandbox; no real IDR moved.", false)
+	h.writeInteractiveHTML(c, usecase.Sep24InteractiveView{ID: view.ID, Kind: view.Kind, Status: view.Status, KYCStatus: string(usecase.KYCStatusApproved)}, "The transaction has been linked. This is a Stellar testnet sandbox; no real IDR moved.", false, "")
 }
 
 func (h *Sep24Handler) interactivePage(c *gin.Context) {
 	transactionID := strings.TrimSpace(c.Param("id"))
-	token := strings.TrimSpace(c.Query("token"))
-	var (
-		view usecase.Sep24InteractiveView
-		err  error
-	)
-	if token != "" {
-		view, err = h.interactive.LoadBrowser(c.Request.Context(), transactionID, token)
-	} else if principal, authenticated := h.sep10Principal(c); authenticated {
-		view, err = h.interactive.Load(c.Request.Context(), principal, transactionID)
-	} else {
+	c.Header("Cache-Control", "no-store")
+	c.Header("Pragma", "no-cache")
+	c.Header("Referrer-Policy", "no-referrer")
+
+	// The URL token is single-use. Exchanging it sets an HttpOnly cookie and
+	// redirects to a token-free URL so the credential never stays in browser
+	// history, logs, or the Referer header.
+	if token := strings.TrimSpace(c.Query("token")); token != "" {
+		view, cookieToken, err := h.interactive.ExchangeBrowserToken(c.Request.Context(), transactionID, token)
+		if err != nil {
+			h.writeError(c, "exchanging SEP-24 browser token", err)
+			return
+		}
+		h.setInteractiveCookie(c, cookieToken)
+		if wantsJSON(c) {
+			h.writeInteractiveJSON(c, view, h.csrfToken(transactionID, cookieToken), "")
+			return
+		}
+		c.Redirect(http.StatusSeeOther, h.interactiveURL(transactionID))
+		return
+	}
+
+	cookieToken, ok := h.interactiveCookieToken(c)
+	if !ok {
 		h.writeError(c, "loading SEP-24 interactive transaction", usecase.ErrSEP24InteractiveNotFound)
 		return
 	}
+	view, err := h.interactive.LoadBrowser(c.Request.Context(), transactionID, cookieToken)
 	if err != nil {
 		h.writeError(c, "loading SEP-24 interactive transaction", err)
 		return
 	}
+	// A GET must never link or complete: both are state mutations and would
+	// let a cross-site image or prefetch advance another user's transfer.
 	message := "Sign in to KailoPay to continue."
 	if user, authenticated := h.currentInteractiveUser(c); authenticated {
-		view, err = h.interactive.Link(c.Request.Context(), transactionID, user)
-		if err != nil {
-			h.writeError(c, "linking SEP-24 interactive session", err)
-			return
-		}
 		message = "Complete identity verification to continue."
+		_ = user
 	}
+	csrf := h.csrfToken(transactionID, cookieToken)
 	if wantsJSON(c) {
 		response := gin.H{
 			"environment":  "sandbox",
 			"network":      usecase.StellarTestnetNetwork,
 			"kyc_required": view.KYCRequired,
 			"interactive":  view,
+			"csrf_token":   csrf,
 		}
 		if view.Transaction != nil {
 			response["transaction"] = h.publicTransaction(*view.Transaction)
@@ -460,7 +504,21 @@ func (h *Sep24Handler) interactivePage(c *gin.Context) {
 		c.JSON(http.StatusOK, response)
 		return
 	}
-	h.writeInteractiveHTML(c, view, message, true)
+	h.writeInteractiveHTML(c, view, message, true, csrf)
+}
+
+func (h *Sep24Handler) writeInteractiveJSON(c *gin.Context, view usecase.Sep24InteractiveView, csrf, message string) {
+	response := gin.H{
+		"environment":  "sandbox",
+		"network":      usecase.StellarTestnetNetwork,
+		"kyc_required": view.KYCRequired,
+		"interactive":  view,
+		"csrf_token":   csrf,
+	}
+	if message != "" {
+		response["message"] = message
+	}
+	c.JSON(http.StatusOK, response)
 }
 
 func (h *Sep24Handler) sep10Principal(c *gin.Context) (usecase.SEP10Principal, bool) {
@@ -510,7 +568,7 @@ func (h *Sep24Handler) writeInteractiveSessionResponse(c *gin.Context, view usec
 	})
 }
 
-func (h *Sep24Handler) writeInteractiveHTML(c *gin.Context, view usecase.Sep24InteractiveView, message string, showForm bool) {
+func (h *Sep24Handler) writeInteractiveHTML(c *gin.Context, view usecase.Sep24InteractiveView, message string, showForm bool, csrf string) {
 	type interactivePageData struct {
 		ID             string
 		Kind           string
@@ -519,6 +577,7 @@ func (h *Sep24Handler) writeInteractiveHTML(c *gin.Context, view usecase.Sep24In
 		Message        string
 		ShowForm       bool
 		NeedsReference bool
+		CSRF           string
 	}
 	data := interactivePageData{
 		ID:             view.ID,
@@ -528,8 +587,9 @@ func (h *Sep24Handler) writeInteractiveHTML(c *gin.Context, view usecase.Sep24In
 		Message:        message,
 		ShowForm:       showForm,
 		NeedsReference: view.Kind == usecase.Sep24KindWithdraw,
+		CSRF:           csrf,
 	}
-	const page = `<!doctype html><html><head><meta charset="utf-8"><title>KailoPay sandbox transfer</title></head><body><main><h1>KailoPay sandbox transfer</h1><p>{{.Message}}</p><p>Stellar testnet only. No real IDR moves. Off-ramp destinations are synthetic sandbox references.</p>{{if .ID}}<p>Transaction: <code>{{.ID}}</code></p>{{end}}{{if .KYCStatus}}<p>KYC status: <strong>{{.KYCStatus}}</strong></p>{{end}}{{if .ShowForm}}<form method="post"><input type="hidden" name="_csrf" value="interactive"><label>{{if .NeedsReference}}Sandbox payout reference <input name="destination_token" required>{{else}}Continue{{end}}</label><button type="submit">Continue</button></form>{{end}}</main></body></html>`
+	const page = `<!doctype html><html><head><meta charset="utf-8"><title>KailoPay sandbox transfer</title></head><body><main><h1>KailoPay sandbox transfer</h1><p>{{.Message}}</p><p>Stellar testnet only. No real IDR moves. Off-ramp destinations are synthetic sandbox references.</p>{{if .ID}}<p>Transaction: <code>{{.ID}}</code></p>{{end}}{{if .KYCStatus}}<p>KYC status: <strong>{{.KYCStatus}}</strong></p>{{end}}{{if .ShowForm}}<form method="post"><input type="hidden" name="_csrf" value="{{.CSRF}}"><label>{{if .NeedsReference}}Sandbox payout reference <input name="destination_token" required>{{else}}Continue{{end}}</label><button type="submit">Continue</button></form>{{end}}</main></body></html>`
 	parsed, err := template.New("sep24-interactive").Parse(page)
 	if err != nil {
 		h.logger.ErrorContext(c.Request.Context(), "rendering SEP-24 interactive page", slog.Any("error", err))
@@ -558,6 +618,95 @@ func (h *Sep24Handler) writeInteractiveResponse(c *gin.Context, view usecase.Sep
 		response["payment_link_url"] = paymentLinkURL
 	}
 	c.JSON(http.StatusOK, response)
+}
+
+const (
+	sep24InteractiveCookie     = "kailopay_sep24_session"
+	sep24InteractiveCookiePath = "/sep24/interactive"
+)
+
+func (h *Sep24Handler) setInteractiveCookie(c *gin.Context, token string) {
+	http.SetCookie(c.Writer, &http.Cookie{
+		Name:     sep24InteractiveCookie,
+		Value:    token,
+		Path:     sep24InteractiveCookiePath,
+		MaxAge:   15 * 60,
+		HttpOnly: true,
+		Secure:   h.config.CookieSecure,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+func (h *Sep24Handler) interactiveCookieToken(c *gin.Context) (string, bool) {
+	token, err := c.Cookie(sep24InteractiveCookie)
+	if err != nil || strings.TrimSpace(token) == "" {
+		return "", false
+	}
+	return strings.TrimSpace(token), true
+}
+
+func (h *Sep24Handler) csrfToken(transactionID, cookieToken string) string {
+	type csrfIssuer interface {
+		InteractiveCSRFToken(string, string) string
+	}
+	issuer, ok := h.interactive.(csrfIssuer)
+	if !ok {
+		return ""
+	}
+	return issuer.InteractiveCSRFToken(transactionID, cookieToken)
+}
+
+func (h *Sep24Handler) csrfTokenValid(c *gin.Context, cookieToken string) bool {
+	expected := h.csrfToken(strings.TrimSpace(c.Param("id")), cookieToken)
+	provided := strings.TrimSpace(c.PostForm("_csrf"))
+	if expected == "" || provided == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(expected), []byte(provided)) == 1
+}
+
+// interactiveRequestAllowed enforces same-site posting. The browser sends
+// Origin for form posts and Referer for older clients; at least one must match
+// the anchor origin or a configured frontend origin.
+func (h *Sep24Handler) interactiveRequestAllowed(c *gin.Context) bool {
+	allowed := make([]string, 0, len(h.config.AllowedOrigins)+1)
+	allowed = append(allowed, h.config.AllowedOrigins...)
+	if anchor, ok := requestOrigin(h.config.TransferServerURL); ok {
+		allowed = append(allowed, anchor)
+	}
+	for _, candidate := range []string{c.GetHeader("Origin"), c.GetHeader("Referer")} {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "" {
+			continue
+		}
+		if originMatches(candidate, allowed) {
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+func requestOrigin(raw string) (string, bool) {
+	parsed, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return "", false
+	}
+	return strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host), true
+}
+
+func originMatches(raw string, allowed []string) bool {
+	candidate, ok := requestOrigin(raw)
+	if !ok {
+		return false
+	}
+	for _, entry := range allowed {
+		normalized, normalizedOK := requestOrigin(entry)
+		if normalizedOK && normalized == candidate {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Sep24Handler) interactiveURL(transactionID string) string {
@@ -595,6 +744,19 @@ func (h *Sep24Handler) publicTransaction(view usecase.Sep24TransactionView) gin.
 		transaction["amount_in"] = strconv.FormatInt(int64(view.Order.FiatAmountMinor), 10)
 		transaction["amount_out"] = view.Order.AssetAmount.String()
 	}
+	transaction["amount_fee"] = "0"
+	transaction["refunded"] = false
+	transaction["more_info_url"] = h.interactiveURL(view.ID)
+	if view.Order.Status == entity.OrderStatusCompleted {
+		transaction["completed_at"] = view.Order.UpdatedAt.UTC().Format(time.RFC3339)
+	}
+	if view.Status == "error" {
+		transaction["message"] = sep24FailureMessage(view.Order.FailureCode)
+	}
+	if view.Kind == usecase.Sep24KindDeposit && view.Order.StellarMemo != "" {
+		transaction["deposit_memo"] = view.Order.StellarMemo
+		transaction["deposit_memo_type"] = "text"
+	}
 	if paymentLinkURL := sep24PaymentLinkURL(view); paymentLinkURL != "" {
 		transaction["payment_link_url"] = paymentLinkURL
 	}
@@ -610,7 +772,6 @@ func (h *Sep24Handler) publicTransaction(view usecase.Sep24TransactionView) gin.
 		transaction["withdraw_memo_type"] = "text"
 		transaction["amount_in"] = view.Order.AssetAmount.String()
 		transaction["amount_out"] = strconv.FormatInt(int64(view.Order.FiatAmountMinor), 10)
-		transaction["more_info_url"] = h.interactiveURL(view.ID)
 	}
 	return transaction
 }
@@ -718,6 +879,22 @@ func parseLimit(value string) (int, error) {
 
 func sep24FormValue(c *gin.Context, key string) string {
 	return strings.TrimSpace(c.PostForm(key))
+}
+
+func (h *Sep24Handler) assetIssuerMatches(c *gin.Context) bool {
+	issuer := strings.TrimSpace(sep24FormValue(c, "asset_issuer"))
+	return issuer == "" || issuer == h.config.AssetIssuer
+}
+
+func sep24FailureMessage(code string) string {
+	switch code {
+	case "checkout_unknown":
+		return "The payment status is being reconciled with the provider."
+	case "":
+		return "The transaction failed. No funds moved."
+	default:
+		return "The transaction failed and is safe to retry."
+	}
 }
 
 func sep24AssetCode(c *gin.Context) string {

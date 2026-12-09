@@ -7,6 +7,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -125,11 +126,14 @@ func TestSEP24InfoUsesExplicitAmountUnits(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decoding response: %v", err)
 	}
-	if payload.Deposit["KXLM"]["amount_unit"] != "idr_minor" || payload.Deposit["KXLM"]["fiat_currency"] != "IDR" ||
-		payload.Deposit["KXLM"]["min_amount"] != float64(10_000) || payload.Deposit["KXLM"]["max_amount"] != float64(10_000_000) {
+	if payload.Deposit["KXLM"]["min_amount"] != "10000" || payload.Deposit["KXLM"]["max_amount"] != "10000000" ||
+		payload.Deposit["KXLM"]["enabled"] != true {
 		t.Fatalf("deposit info = %#v", payload.Deposit["KXLM"])
 	}
-	if payload.Withdraw["KXLM"]["amount_unit"] != "KXLM" || payload.Withdraw["KXLM"]["fiat_currency"] != "IDR" {
+	if _, legacy := payload.Deposit["KXLM"]["amount_unit"]; legacy {
+		t.Fatalf("deposit info must not expose non-standard amount_unit: %#v", payload.Deposit["KXLM"])
+	}
+	if payload.Withdraw["KXLM"]["min_amount"] != "1" || payload.Withdraw["KXLM"]["max_amount"] != "100000" {
 		t.Fatalf("withdraw info = %#v", payload.Withdraw["KXLM"])
 	}
 }
@@ -264,5 +268,133 @@ func TestSEP24TransactionsReturnsOwnerHistory(t *testing.T) {
 	}
 	if len(payload.Transactions) != 1 || payload.Transactions[0].ID != "deposit-order-1" || payload.Transactions[0].Status != "completed" {
 		t.Fatalf("transactions = %+v", payload.Transactions)
+	}
+}
+
+type sep24InteractiveFake struct {
+	exchangedToken string
+	linkCalls      int
+	completeCalls  int
+}
+
+func (f *sep24InteractiveFake) Start(context.Context, usecase.SEP10Principal, usecase.Sep24InteractiveRequest) (usecase.Sep24InteractiveView, error) {
+	return usecase.Sep24InteractiveView{}, nil
+}
+
+func (f *sep24InteractiveFake) Load(context.Context, usecase.SEP10Principal, string) (usecase.Sep24InteractiveView, error) {
+	return usecase.Sep24InteractiveView{ID: "deposit-interactive-1", Kind: usecase.Sep24KindDeposit}, nil
+}
+
+func (f *sep24InteractiveFake) LoadBrowser(context.Context, string, string) (usecase.Sep24InteractiveView, error) {
+	return usecase.Sep24InteractiveView{ID: "deposit-interactive-1", Kind: usecase.Sep24KindDeposit}, nil
+}
+
+func (f *sep24InteractiveFake) ExchangeBrowserToken(_ context.Context, transactionID, token string) (usecase.Sep24InteractiveView, string, error) {
+	f.exchangedToken = token
+	return usecase.Sep24InteractiveView{ID: transactionID, Kind: usecase.Sep24KindDeposit}, "cookie-token", nil
+}
+
+func (f *sep24InteractiveFake) Link(context.Context, string, usecase.AuthenticatedUser) (usecase.Sep24InteractiveView, error) {
+	f.linkCalls++
+	return usecase.Sep24InteractiveView{}, nil
+}
+
+func (f *sep24InteractiveFake) Complete(context.Context, string, usecase.AuthenticatedUser, usecase.Sep24InteractiveCompletion) (usecase.Sep24TransactionView, error) {
+	f.completeCalls++
+	return usecase.Sep24TransactionView{ID: "deposit-interactive-1", Kind: usecase.Sep24KindDeposit, Status: "pending_user_transfer_start"}, nil
+}
+
+func (f *sep24InteractiveFake) InteractiveCSRFToken(transactionID, token string) string {
+	return "csrf-" + transactionID + "-" + token
+}
+
+func newInteractiveHandler(fake *sep24InteractiveFake) *Sep24Handler {
+	handler := NewSep24Handler(nil, Sep24Config{
+		TransferServerURL: "https://anchor.example/sep24",
+		AllowedOrigins:    []string{"https://wallet.example"},
+	}, nil)
+	handler.ConfigureInteractive(fake, nil, nil, "")
+	return handler
+}
+
+func TestSEP24InteractiveGETExchangesTokenWithoutMutating(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fake := &sep24InteractiveFake{}
+	handler := newInteractiveHandler(fake)
+	router := gin.New()
+	router.GET("/sep24/interactive/:id", handler.Interactive)
+	router.POST("/sep24/interactive/:id", handler.InteractiveComplete)
+
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/sep24/interactive/deposit-interactive-1?token=url-token", nil))
+	if response.Code != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303 (body=%q)", response.Code, response.Body.String())
+	}
+	if response.Header().Get("Cache-Control") != "no-store" || response.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("missing no-store/no-referrer headers: %v", response.Header())
+	}
+	cookies := response.Result().Cookies()
+	if len(cookies) != 1 || !cookies[0].HttpOnly || cookies[0].Path != "/sep24/interactive" {
+		t.Fatalf("interactive cookie = %+v", cookies)
+	}
+	if cookies[0].SameSite != http.SameSiteLaxMode {
+		t.Fatalf("cookie SameSite = %v", cookies[0].SameSite)
+	}
+	if fake.linkCalls != 0 || fake.completeCalls != 0 {
+		t.Fatalf("GET mutated state: links=%d completes=%d", fake.linkCalls, fake.completeCalls)
+	}
+
+	// Following the redirect with the cookie renders a page carrying the
+	// per-session CSRF token and still performs no mutation.
+	page := httptest.NewRecorder()
+	pageRequest := httptest.NewRequest(http.MethodGet, "/sep24/interactive/deposit-interactive-1", nil)
+	pageRequest.AddCookie(cookies[0])
+	router.ServeHTTP(page, pageRequest)
+	if page.Code != http.StatusOK || !strings.Contains(page.Body.String(), "csrf-deposit-interactive-1-cookie-token") {
+		t.Fatalf("page status = %d, body = %q", page.Code, page.Body.String())
+	}
+	if fake.linkCalls != 0 || fake.completeCalls != 0 {
+		t.Fatalf("page render mutated state: links=%d completes=%d", fake.linkCalls, fake.completeCalls)
+	}
+}
+
+func TestSEP24InteractivePOSTRequiresCookieCSRFAndOrigin(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	fake := &sep24InteractiveFake{}
+	handler := newInteractiveHandler(fake)
+	router := gin.New()
+	router.POST("/sep24/interactive/:id", handler.InteractiveComplete)
+
+	cookie := &http.Cookie{Name: "kailopay_sep24_session", Value: "cookie-token"}
+	post := func(origin, csrf string) *httptest.ResponseRecorder {
+		form := url.Values{"_csrf": {csrf}}
+		request := httptest.NewRequest(http.MethodPost, "/sep24/interactive/deposit-interactive-1", strings.NewReader(form.Encode()))
+		request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		if origin != "" {
+			request.Header.Set("Origin", origin)
+		}
+		request.AddCookie(cookie)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		return response
+	}
+
+	if response := post("https://anchor.example", ""); response.Code != http.StatusForbidden {
+		t.Fatalf("missing csrf status = %d, want 403", response.Code)
+	}
+	if response := post("https://evil.example", "csrf-deposit-interactive-1-cookie-token"); response.Code != http.StatusBadRequest {
+		t.Fatalf("cross-origin status = %d, want 400", response.Code)
+	}
+	if fake.completeCalls != 0 {
+		t.Fatalf("cross-site post completed a transfer: %d", fake.completeCalls)
+	}
+	// Without a signed-in user the valid request renders the sign-in page and
+	// never completes; the origin and CSRF checks must already have passed.
+	response := post("https://wallet.example", "csrf-deposit-interactive-1-cookie-token")
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "Sign in") {
+		t.Fatalf("valid request status = %d, body = %q", response.Code, response.Body.String())
+	}
+	if fake.completeCalls != 0 {
+		t.Fatalf("unauthenticated post completed a transfer: %d", fake.completeCalls)
 	}
 }

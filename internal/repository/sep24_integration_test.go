@@ -59,3 +59,44 @@ func TestSEP24RepositoryRejectsDirectionMismatch(t *testing.T) {
 func testFutureExpiry() time.Time {
 	return time.Now().UTC().Add(5 * time.Minute)
 }
+
+func TestSEP38QuoteIsConsumedInTheOrderTransaction(t *testing.T) {
+	store := newIntegrationStore(t)
+	ctx := context.Background()
+	quotes := NewSEP38QuoteRepository(store.db)
+	quoteID := "quote-00000000-0000-4000-8000-0000000000f1"
+	createdAt := time.Date(2026, 8, 22, 1, 0, 0, 0, time.UTC)
+	if err := quotes.Create(ctx, entity.SEP38Quote{
+		ID: "00000000-0000-4000-8000-0000000000f1", QuoteID: quoteID, WalletAccount: "GACCOUNT",
+		SellAsset: usecase.Sep38IDRAsset, BuyAsset: usecase.Sep38XLMAsset,
+		SellAmount: "100000", BuyAmount: "40", Price: "2500", SpreadBPS: 0,
+		DeliveryMethod: "xendit", ExpiresAt: createdAt.Add(10 * time.Minute), CreatedAt: createdAt, UpdatedAt: createdAt,
+	}); err != nil {
+		t.Fatalf("creating quote fixture: %v", err)
+	}
+	orderID := "00000000-0000-4000-8000-0000000000e3"
+	record := testCreateRecord(orderID, entity.PaymentMethodQRIS, 100_000, 40_000_000, createdAt.Add(5*time.Minute))
+	record.WalletAccount, record.QuoteID = "GACCOUNT", quoteID
+	if err := store.onramp.ReserveAndCreate(ctx, record, 1_000_000_000); err != nil {
+		t.Fatalf("ReserveAndCreate() error = %v", err)
+	}
+	stored, err := quotes.Find(ctx, "GACCOUNT", quoteID)
+	if err != nil {
+		t.Fatalf("Find(quote) error = %v", err)
+	}
+	if stored.ConsumedAt == nil {
+		t.Fatal("quote was not consumed inside the order transaction")
+	}
+
+	// A second order cannot reuse the consumed quote, and the failed attempt
+	// must not leave a partially created order behind.
+	secondID := "00000000-0000-4000-8000-0000000000e4"
+	replay := testCreateRecord(secondID, entity.PaymentMethodQRIS, 100_000, 40_000_000, createdAt.Add(5*time.Minute))
+	replay.WalletAccount, replay.QuoteID = "GACCOUNT", quoteID
+	if err := store.onramp.ReserveAndCreate(ctx, replay, 1_000_000_000); !errors.Is(err, usecase.ErrSEP38QuoteConsumed) {
+		t.Fatalf("reused quote error = %v, want %v", err, usecase.ErrSEP38QuoteConsumed)
+	}
+	if countRows(t, store.db, &entity.OrderRecord{}) != 1 {
+		t.Fatal("rejected quote consumption still created an order")
+	}
+}

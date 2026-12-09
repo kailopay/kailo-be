@@ -192,6 +192,15 @@ func (r *interactiveSessionRepositoryFake) FindByBrowserTokenHash(_ context.Cont
 	return r.session, nil
 }
 
+func (r *interactiveSessionRepositoryFake) RotateBrowserToken(_ context.Context, transactionID string, currentHash, nextHash []byte, now time.Time) error {
+	if r.session.TransactionID != transactionID || string(r.session.BrowserTokenHash) != string(currentHash) {
+		return ErrSEP24InteractiveNotFound
+	}
+	r.session.BrowserTokenHash = append([]byte(nil), nextHash...)
+	r.session.UpdatedAt = now
+	return nil
+}
+
 func (r *interactiveSessionRepositoryFake) LinkUser(_ context.Context, transactionID, walletAccount, userID, sessionID, kycStatus string, now time.Time) error {
 	if r.session.TransactionID != transactionID || r.session.WalletAccount != walletAccount {
 		return ErrSEP24InteractiveNotFound
@@ -231,6 +240,7 @@ type interactiveTransfersFake struct {
 	depositCalls  int
 	withdrawCalls int
 	view          Sep24TransactionView
+	lastWithdraw  Sep24WithdrawCommand
 }
 
 func (f *interactiveTransfersFake) StartDeposit(context.Context, Sep24DepositCommand) (Sep24TransactionView, error) {
@@ -239,10 +249,22 @@ func (f *interactiveTransfersFake) StartDeposit(context.Context, Sep24DepositCom
 	return f.view, nil
 }
 
-func (f *interactiveTransfersFake) StartWithdraw(context.Context, Sep24WithdrawCommand) (Sep24TransactionView, error) {
+func (f *interactiveTransfersFake) StartWithdraw(_ context.Context, command Sep24WithdrawCommand) (Sep24TransactionView, error) {
 	f.withdrawCalls++
+	f.lastWithdraw = command
 	f.view = Sep24TransactionView{ID: "withdraw-order", Kind: Sep24KindWithdraw, Status: "pending_user_transfer_start"}
 	return f.view, nil
+}
+
+func (f *interactiveTransfersFake) GetOrderTransaction(_ context.Context, _ OrderPrincipal, orderID, transactionID, kind string) (Sep24TransactionView, error) {
+	if f.view.ID == "" {
+		return Sep24TransactionView{}, ErrSEP24TransactionNotFound
+	}
+	view := f.view
+	view.ID = transactionID
+	view.Kind = kind
+	_ = orderID
+	return view, nil
 }
 
 func (f *interactiveTransfersFake) GetTransaction(context.Context, OrderPrincipal, string) (Sep24TransactionView, error) {
@@ -250,4 +272,93 @@ func (f *interactiveTransfersFake) GetTransaction(context.Context, OrderPrincipa
 		return Sep24TransactionView{}, ErrSEP24TransactionNotFound
 	}
 	return f.view, nil
+}
+
+func TestSEP24InteractiveBrowserTokenIsSingleUse(t *testing.T) {
+	repository := &interactiveSessionRepositoryFake{}
+	service := newInteractiveService(t, repository, &interactiveTransfersFake{}, &interactiveKYCFake{})
+	view, err := service.Start(context.Background(), SEP10Principal{Account: "GACCOUNT"}, Sep24InteractiveRequest{
+		Kind: Sep24KindDeposit, AssetCode: KXLMAssetCode, AmountMinor: 1,
+	})
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	parsed, _ := url.Parse(view.URL)
+	urlToken := parsed.Query().Get("token")
+	_, cookieToken, err := service.ExchangeBrowserToken(context.Background(), view.ID, urlToken)
+	if err != nil {
+		t.Fatalf("ExchangeBrowserToken() error = %v", err)
+	}
+	if cookieToken == "" || cookieToken == urlToken {
+		t.Fatalf("cookie token was not rotated: url=%q cookie=%q", urlToken, cookieToken)
+	}
+	if _, _, err := service.ExchangeBrowserToken(context.Background(), view.ID, urlToken); !errors.Is(err, ErrSEP24InteractiveNotFound) {
+		t.Fatalf("replayed URL token error = %v, want not found", err)
+	}
+	if _, err := service.LoadBrowser(context.Background(), view.ID, urlToken); !errors.Is(err, ErrSEP24InteractiveNotFound) {
+		t.Fatalf("LoadBrowser(old token) error = %v, want not found", err)
+	}
+	if _, err := service.LoadBrowser(context.Background(), view.ID, cookieToken); err != nil {
+		t.Fatalf("LoadBrowser(cookie token) error = %v", err)
+	}
+}
+
+func TestSEP24InteractiveCSRFTokenIsBoundToSessionToken(t *testing.T) {
+	service := newInteractiveService(t, &interactiveSessionRepositoryFake{}, &interactiveTransfersFake{}, &interactiveKYCFake{})
+	first := service.InteractiveCSRFToken("deposit-interactive-1", "token-a")
+	second := service.InteractiveCSRFToken("deposit-interactive-1", "token-b")
+	if first == "" || first == second {
+		t.Fatalf("csrf tokens are not bound to the session token: %q vs %q", first, second)
+	}
+	if other := service.InteractiveCSRFToken("deposit-interactive-2", "token-a"); other == first {
+		t.Fatal("csrf token is not bound to the transaction id")
+	}
+}
+
+func TestSEP24InteractiveIdempotencyKeyIsPerSession(t *testing.T) {
+	transfers := &interactiveTransfersFake{}
+	var keys []string
+	for _, id := range []string{"session-a", "session-b"} {
+		service := newInteractiveService(t, &interactiveSessionRepositoryFake{}, transfers, &interactiveKYCFake{approved: true})
+		service.config.NewID = func() (string, error) { return id, nil }
+		view, err := service.Start(context.Background(), SEP10Principal{Account: "GACCOUNT"}, Sep24InteractiveRequest{
+			Kind: Sep24KindWithdraw, AssetCode: KXLMAssetCode, AssetAmount: "1.25",
+		})
+		if err != nil {
+			t.Fatalf("Start() error = %v", err)
+		}
+		user := AuthenticatedUser{User: UserProfile{ID: "user-1", EmailVerified: true}, SessionID: "session-1"}
+		if _, err := service.Complete(context.Background(), view.ID, user, Sep24InteractiveCompletion{DestinationToken: "ref"}); err != nil {
+			t.Fatalf("Complete() error = %v", err)
+		}
+		keys = append(keys, transfers.lastWithdraw.IdempotencyKey)
+	}
+	if keys[0] == keys[1] || keys[0] == "" || keys[1] == "" {
+		t.Fatalf("interactive sessions shared an idempotency key: %q", keys)
+	}
+}
+
+func TestSEP24InteractiveCompleteReturnsSessionTransactionID(t *testing.T) {
+	service := newInteractiveService(t, &interactiveSessionRepositoryFake{}, &interactiveTransfersFake{}, &interactiveKYCFake{approved: true})
+	view, err := service.Start(context.Background(), SEP10Principal{Account: "GACCOUNT"}, Sep24InteractiveRequest{
+		Kind: Sep24KindWithdraw, AssetCode: KXLMAssetCode, AssetAmount: "1.25",
+	})
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	user := AuthenticatedUser{User: UserProfile{ID: "user-1", EmailVerified: true}, SessionID: "session-1"}
+	completed, err := service.Complete(context.Background(), view.ID, user, Sep24InteractiveCompletion{DestinationToken: "ref"})
+	if err != nil {
+		t.Fatalf("Complete() error = %v", err)
+	}
+	if completed.ID != view.ID {
+		t.Fatalf("completed transaction id = %q, want session id %q", completed.ID, view.ID)
+	}
+	reloaded, err := service.Load(context.Background(), SEP10Principal{Account: "GACCOUNT"}, view.ID)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if reloaded.Transaction == nil || reloaded.Transaction.ID != view.ID {
+		t.Fatalf("reloaded transaction = %+v, want id %q", reloaded.Transaction, view.ID)
+	}
 }
