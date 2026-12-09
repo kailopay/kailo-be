@@ -41,6 +41,8 @@ func (h *XenditCallbackHandler) ServeHTTP(w http.ResponseWriter, request *http.R
 		writeCallbackJSON(w, http.StatusOK, map[string]string{"status": "accepted"})
 	case errors.Is(err, usecase.ErrInvalidCallback):
 		writeCallbackJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication failed"})
+	case errors.Is(err, usecase.ErrUnsupportedCallback):
+		writeCallbackJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported callback"})
 	case errors.Is(err, usecase.ErrPaymentMismatch), errors.Is(err, usecase.ErrOrderNotFound):
 		writeCallbackJSON(w, http.StatusOK, map[string]string{"status": "retained"})
 	default:

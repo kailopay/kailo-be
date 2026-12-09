@@ -95,7 +95,7 @@ func (c *Client) VerifyCallback(raw []byte, token string) (usecase.Callback, err
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	if err := decoder.Decode(&payload); err != nil || payload.Event == "" {
-		return usecase.Callback{}, usecase.ErrInvalidCallback
+		return usecase.Callback{}, usecase.ErrUnsupportedCallback
 	}
 	switch payload.Event {
 	case "payment_session.completed", "payment_session.expired":
@@ -104,13 +104,13 @@ func (c *Client) VerifyCallback(raw []byte, token string) (usecase.Callback, err
 			sessionID = payload.Data.ID
 		}
 		if sessionID == "" {
-			return usecase.Callback{}, usecase.ErrInvalidCallback
+			return usecase.Callback{}, usecase.ErrUnsupportedCallback
 		}
 		return usecase.Callback{EventID: payload.Event + ":" + sessionID, EventType: payload.Event,
 			CheckoutID: sessionID}, nil
 	case "payment.capture":
 		if payload.Data.PaymentID == "" || (payload.Data.PaymentSessionID == "" && payload.Data.PaymentRequestID == "") {
-			return usecase.Callback{}, usecase.ErrInvalidCallback
+			return usecase.Callback{}, usecase.ErrUnsupportedCallback
 		}
 		checkoutID := payload.Data.PaymentRequestID
 		if payload.Data.PaymentSessionID != "" {
@@ -118,7 +118,7 @@ func (c *Client) VerifyCallback(raw []byte, token string) (usecase.Callback, err
 		}
 		return usecase.Callback{EventID: payload.Data.PaymentID, EventType: payload.Event, CheckoutID: checkoutID}, nil
 	default:
-		return usecase.Callback{}, usecase.ErrInvalidCallback
+		return usecase.Callback{}, usecase.ErrUnsupportedCallback
 	}
 }
 
@@ -288,7 +288,11 @@ func (c *Client) CreateCheckout(ctx context.Context, input usecase.CheckoutInput
 		parsed = parsed.UTC()
 		expiresAt = &parsed
 	}
-	return usecase.Checkout{ProviderID: provider.PaymentSessionID, PaymentRequestID: provider.PaymentRequestID, Method: input.Method, Status: provider.Status,
+	channelCode := ""
+	if len(allowedChannels) == 1 {
+		channelCode = allowedChannels[0]
+	}
+	return usecase.Checkout{ProviderID: provider.PaymentSessionID, PaymentRequestID: provider.PaymentRequestID, Method: input.Method, ChannelCode: channelCode, Status: provider.Status,
 		PresentationType: "PAYMENT_LINK", PresentationValue: provider.PaymentLinkURL, PaymentLinkURL: provider.PaymentLinkURL,
 		ExpiresAt: expiresAt}, nil
 }

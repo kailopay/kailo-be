@@ -11,8 +11,9 @@ import (
 )
 
 var (
-	ErrInvalidCallback = errors.New("invalid payment callback")
-	ErrPaymentMismatch = errors.New("payment evidence does not match checkout")
+	ErrInvalidCallback     = errors.New("invalid payment callback")
+	ErrUnsupportedCallback = errors.New("unsupported or malformed payment callback")
+	ErrPaymentMismatch     = errors.New("payment evidence does not match checkout")
 )
 
 type Callback struct {
