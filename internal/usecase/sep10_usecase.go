@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -33,8 +34,9 @@ type SEP10Principal struct {
 }
 
 type SEP10ChallengeView struct {
-	Transaction string    `json:"transaction"`
-	ExpiresAt   time.Time `json:"expires_at,omitempty"`
+	Transaction       string    `json:"transaction"`
+	NetworkPassphrase string    `json:"network_passphrase,omitempty"`
+	ExpiresAt         time.Time `json:"expires_at,omitempty"`
 }
 
 type SEP10TokenView struct {
@@ -91,6 +93,10 @@ func NewSEP10Usecase(dependencies SEP10Dependencies, config SEP10ServiceConfig) 
 		strings.TrimSpace(config.TokenAudience) == "" || strings.TrimSpace(config.TokenSecret) == "" {
 		return nil, errors.New("valid SEP-10 dependencies and configuration are required")
 	}
+	issuer, err := url.Parse(strings.TrimSpace(config.TokenIssuer))
+	if err != nil || issuer.Scheme != "https" || issuer.Host == "" {
+		return nil, errors.New("SEP-10 token issuer must be an https URI")
+	}
 	key := sep10TokenKey(config.TokenSecret)
 	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.HS256, Key: key}, nil)
 	if err != nil {
@@ -123,7 +129,7 @@ func (s *SEP10Usecase) Challenge(ctx context.Context, account string) (SEP10Chal
 	}); err != nil {
 		return SEP10ChallengeView{}, fmt.Errorf("storing SEP-10 challenge: %w", err)
 	}
-	return SEP10ChallengeView{Transaction: transaction, ExpiresAt: expiresAt}, nil
+	return SEP10ChallengeView{Transaction: transaction, NetworkPassphrase: s.config.Network, ExpiresAt: expiresAt}, nil
 }
 
 func (s *SEP10Usecase) Exchange(ctx context.Context, signedChallenge string) (SEP10TokenView, error) {
@@ -175,7 +181,8 @@ func (s *SEP10Usecase) Exchange(ctx context.Context, signedChallenge string) (SE
 			IssuedAt: jwt.NewNumericDate(now),
 			ID:       tokenID,
 		},
-		Account: account,
+		Account:   account,
+		TokenType: "sep10+jwt",
 	}
 	token, err := jwt.Signed(s.signer).Claims(claims).Serialize()
 	if err != nil {
@@ -209,7 +216,7 @@ func (s *SEP10Usecase) Authenticate(ctx context.Context, token string) (SEP10Pri
 	}, 0); err != nil {
 		return SEP10Principal{}, ErrSEP10InvalidToken
 	}
-	if claims.Account == "" || claims.Account != claims.Subject || claims.ID == "" ||
+	if claims.Account == "" || claims.Account != claims.Subject || claims.ID == "" || claims.TokenType != "sep10+jwt" ||
 		s.dependencies.Signer.ValidateAccount(claims.Account) != nil {
 		return SEP10Principal{}, ErrSEP10InvalidToken
 	}
@@ -218,7 +225,8 @@ func (s *SEP10Usecase) Authenticate(ctx context.Context, token string) (SEP10Pri
 
 type sep10TokenClaims struct {
 	jwt.Claims
-	Account string `json:"account"`
+	Account   string `json:"account"`
+	TokenType string `json:"typ,omitempty"`
 }
 
 func sep10TokenKey(secret string) []byte {

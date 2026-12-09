@@ -75,7 +75,7 @@ func sep10ErrorMapping(err error) (string, int) {
 		errors.Is(err, usecase.ErrSEP10ChallengeExpired), errors.Is(err, usecase.ErrSEP10AccountMismatch):
 		return "INVALID_REQUEST", http.StatusBadRequest
 	case errors.Is(err, usecase.ErrSEP10ChallengeConsumed):
-		return "CHALLENGE_REPLAYED", http.StatusConflict
+		return "CHALLENGE_REPLAYED", http.StatusBadRequest
 	case errors.Is(err, usecase.ErrSEP10InvalidToken):
 		return "INVALID_TOKEN", http.StatusUnauthorized
 	default:

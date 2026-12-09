@@ -69,7 +69,7 @@ func newSEP10TestService(t *testing.T, signer *sep10SignerFake, repository *sep1
 		HomeDomain:    "anchor.example.com",
 		ChallengeTTL:  5 * time.Minute,
 		TokenTTL:      2 * time.Minute,
-		TokenIssuer:   "kailopay",
+		TokenIssuer:   "https://kailopay.test",
 		TokenAudience: audience,
 		TokenSecret:   "sep10-test-secret",
 		Now:           func() time.Time { return *now },
