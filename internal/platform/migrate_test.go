@@ -11,15 +11,30 @@ func TestRepositoryMigrationsIncludeSimulatedOfframpRetirementVersion(t *testing
 	if err != nil {
 		t.Fatalf("DiscoverMigrations() error = %v", err)
 	}
-	if len(migrations) != 16 {
-		t.Fatalf("migration count = %d, want 16", len(migrations))
+	if len(migrations) < 16 {
+		t.Fatalf("migration count = %d, want at least 16", len(migrations))
+	}
+	var found000016, found000019 bool
+	for _, m := range migrations {
+		if m.Version == 16 && m.Name == "simulated_offramp_retirement" {
+			found000016 = m.UpSQL != "" && m.DownSQL != ""
+		}
+		if m.Version == 19 && m.Name == "kxlm_orders_and_stellar_transactions" {
+			found000019 = m.UpSQL != "" && m.DownSQL != ""
+		}
+		if m.Version == 20 && m.Name == "offramp_deposit_reconciliation" {
+			_ = m
+		}
+	}
+	if !found000016 {
+		t.Fatal("expected migration 000016 simulated_offramp_retirement with up and down SQL")
+	}
+	if !found000019 {
+		t.Fatal("expected migration 000019 kxlm_orders_and_stellar_transactions with up and down SQL")
 	}
 	last := migrations[len(migrations)-1]
-	if last.Version != 16 || last.Name != "simulated_offramp_retirement" {
-		t.Fatalf("last migration = %#v", last)
-	}
-	if last.UpSQL == "" || last.DownSQL == "" {
-		t.Fatal("webhook delivery migration must have both up and down SQL")
+	if last.Version < 20 {
+		t.Fatalf("last migration = %d %s, want at least version 20", last.Version, last.Name)
 	}
 }
 
