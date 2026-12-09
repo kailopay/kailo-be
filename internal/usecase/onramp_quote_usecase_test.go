@@ -57,3 +57,70 @@ func TestQuotePolicyRejectsStaleAndMalformedPrices(t *testing.T) {
 		})
 	}
 }
+
+func TestQuotePolicySpreadDirection(t *testing.T) {
+	now := time.Date(2026, 8, 20, 1, 0, 0, 0, time.UTC)
+	market := MarketPrice{IDRPerXLM: "2500", ObservedAt: now}
+	midPolicy := QuotePolicy{TTL: 5 * time.Minute, MaxAge: 2 * time.Minute, SpreadBPS: 0}
+	spreadPolicy := QuotePolicy{TTL: 5 * time.Minute, MaxAge: 2 * time.Minute, SpreadBPS: 100}
+
+	buyMid, err := midPolicy.Create(now, entity.IDR(100_000), market)
+	if err != nil {
+		t.Fatalf("mid buy: %v", err)
+	}
+	sellMid, err := midPolicy.CreateReverse(now, entity.Stroops(400_000_000), market)
+	if err != nil {
+		t.Fatalf("mid sell: %v", err)
+	}
+
+	tests := []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{
+			name: "buy gives fewer stroops than mid-market",
+			run: func(t *testing.T) {
+				q, err := spreadPolicy.Create(now, entity.IDR(100_000), market)
+				if err != nil {
+					t.Fatalf("Create() error = %v", err)
+				}
+				if q.AssetAmount >= buyMid.AssetAmount {
+					t.Fatalf("buy asset amount = %d, want less than mid-market %d", q.AssetAmount, buyMid.AssetAmount)
+				}
+				if q.AdjustedRate != "2525" {
+					t.Fatalf("adjusted rate = %s, want 2525", q.AdjustedRate)
+				}
+			},
+		},
+		{
+			name: "sell pays less IDR than mid-market",
+			run: func(t *testing.T) {
+				q, err := spreadPolicy.CreateReverse(now, entity.Stroops(400_000_000), market)
+				if err != nil {
+					t.Fatalf("CreateReverse() error = %v", err)
+				}
+				if q.FiatAmount >= sellMid.FiatAmount {
+					t.Fatalf("sell fiat amount = %d, want less than mid-market %d", q.FiatAmount, sellMid.FiatAmount)
+				}
+				if q.AdjustedRate != "2475" {
+					t.Fatalf("adjusted rate = %s, want 2475", q.AdjustedRate)
+				}
+			},
+		},
+		{
+			name: "spread of 10000 bps is rejected",
+			run: func(t *testing.T) {
+				bad := QuotePolicy{TTL: 5 * time.Minute, MaxAge: 2 * time.Minute, SpreadBPS: 10_000}
+				if _, err := bad.Create(now, entity.IDR(100_000), market); !errors.Is(err, ErrInvalidQuote) {
+					t.Fatalf("Create() error = %v, want ErrInvalidQuote", err)
+				}
+				if _, err := bad.CreateReverse(now, entity.Stroops(400_000_000), market); !errors.Is(err, ErrInvalidQuote) {
+					t.Fatalf("CreateReverse() error = %v, want ErrInvalidQuote", err)
+				}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, tt.run)
+	}
+}

@@ -291,6 +291,10 @@ func (s *OfframpUsecase) Create(ctx context.Context, command OfframpCommand) (Or
 	if err != nil {
 		return OrderView{}, false, fmt.Errorf("generating order id: %w", err)
 	}
+	destinationJSON, err := json.Marshal(map[string]string{"destination_token": command.DestinationToken})
+	if err != nil {
+		return OrderView{}, false, fmt.Errorf("encoding withdrawal destination: %w", err)
+	}
 	record := OfframpCreateRecord{
 		OrderID:            orderID,
 		Principal:          command.Principal,
@@ -302,7 +306,7 @@ func (s *OfframpUsecase) Create(ctx context.Context, command OfframpCommand) (Or
 		AssetIssuer:        s.config.AssetIssuer,
 		Quote:              quote,
 		WithdrawalMethod:   command.WithdrawalMethod,
-		DestinationToken:   []byte(command.DestinationToken),
+		DestinationToken:   destinationJSON,
 		Memo:               OfframpDepositMemo(orderID),
 		ExpiresAt:          now.Add(s.config.DepositExpiry),
 		CreatedAt:          now,

@@ -199,6 +199,13 @@ func (s *Sep24InteractiveUsecase) Start(ctx context.Context, principal SEP10Prin
 	requestHash := sha256.Sum256(payload)
 	browserTokenHash := sha256.Sum256([]byte(token))
 	transactionID := Sep24InteractiveID(normalized.Kind, id)
+	var destinationToken []byte
+	if strings.TrimSpace(normalized.DestinationToken) != "" {
+		destinationToken, err = json.Marshal(map[string]string{"destination_token": normalized.DestinationToken})
+		if err != nil {
+			return Sep24InteractiveView{}, fmt.Errorf("encoding SEP-24 destination token: %w", err)
+		}
+	}
 	session := entity.SEP24InteractiveSession{
 		ID:               id,
 		TransactionID:    transactionID,
@@ -211,7 +218,7 @@ func (s *Sep24InteractiveUsecase) Start(ctx context.Context, principal SEP10Prin
 		AssetAmount:      optionalString(normalized.AssetAmount),
 		FiatAmountMinor:  optionalIDR(normalized.AmountMinor),
 		PaymentMethod:    optionalPaymentMethod(normalized.PaymentMethod),
-		DestinationToken: []byte(normalized.DestinationToken),
+		DestinationToken: destinationToken,
 		QuoteID:          optionalString(normalized.QuoteID),
 		KYCStatus:        interactiveKYCStatusPending,
 		ExpiresAt:        expiresAt,

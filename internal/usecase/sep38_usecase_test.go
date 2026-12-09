@@ -46,7 +46,7 @@ func TestSep38PriceUsesSharedQuotePolicyForBothDirections(t *testing.T) {
 		{
 			name:      "XLM to IDR",
 			request:   Sep38PriceRequest{SellAsset: Sep38XLMAsset, BuyAsset: Sep38IDRAsset, SellAmount: "40"},
-			wantPrice: "0.0004", wantTotal: "0.000396039603960396", wantSell: "40.0000000", wantBuy: "101000",
+			wantPrice: "0.0004", wantTotal: "0.000404040404040404", wantSell: "40.0000000", wantBuy: "99000",
 		},
 	}
 	for _, test := range tests {

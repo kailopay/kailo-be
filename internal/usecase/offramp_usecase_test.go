@@ -79,24 +79,24 @@ func TestQuotePolicyCreateReverseFloorsIDRAndAppliesSpread(t *testing.T) {
 	policy := QuotePolicy{TTL: 5 * time.Minute, MaxAge: 2 * time.Minute, SpreadBPS: 100}
 	market := MarketPrice{IDRPerXLM: "2500", ObservedAt: now.Add(-time.Second)}
 
-	quote, err := policy.CreateReverse(now, 4_000_000_000, market) // 400 XLM at 2500 + 1% = 10100 IDR/XLM
+	quote, err := policy.CreateReverse(now, 4_000_000_000, market) // 400 XLM at 2500 IDR/XLM, sell spread -1%
 	if err != nil {
 		t.Fatalf("CreateReverse() error = %v", err)
 	}
-	if quote.FiatAmount != 1_010_000 { // 400 XLM * 2525 IDR/XLM (2500+1%)
-		t.Fatalf("fiat = %d, want 4040000", quote.FiatAmount)
+	if quote.FiatAmount != 990_000 { // 400 XLM * 2475 IDR/XLM (2500 - 1%)
+		t.Fatalf("fiat = %d, want 990000", quote.FiatAmount)
 	}
 	if quote.AssetAmount != 4_000_000_000 {
 		t.Fatalf("asset = %d", quote.AssetAmount)
 	}
 
-	// Flooring: a tiny amount quotes a tiny (or zero) IDR payout, never rounded up.
+	// Flooring: a tiny amount quotes a tiny IDR payout, never rounded up.
 	dust, err := policy.CreateReverse(now, 100_000_000, market) // 10 XLM
 	if err != nil {
 		t.Fatalf("CreateReverse(dust) error = %v", err)
 	}
-	if int64(dust.FiatAmount) != 25_250 { // 10 XLM * 2525 IDR (2500 + 1% spread)
-		t.Fatalf("dust quote = %d, want 25250", dust.FiatAmount)
+	if int64(dust.FiatAmount) != 24_750 { // 10 XLM * 2475 IDR (2500 - 1% spread)
+		t.Fatalf("dust quote = %d, want 24750", dust.FiatAmount)
 	}
 
 	stale := market

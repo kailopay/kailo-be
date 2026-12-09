@@ -44,7 +44,7 @@ func TestQuotePreviewUsecasePreviewsBothDirections(t *testing.T) {
 		{
 			name: "sell KXLM for IDR", command: QuotePreviewCommand{Direction: QuoteDirectionSell,
 				FiatCurrency: IDRCurrency, AssetNetwork: StellarTestnetNetwork, AssetCode: KXLMAssetCode, AssetAmount: "40.0000000"},
-			wantFiat: 101_000, wantAsset: 400_000_000, wantRate: "2525", wantDirect: QuoteDirectionSell,
+			wantFiat: 99_000, wantAsset: 400_000_000, wantRate: "2475", wantDirect: QuoteDirectionSell,
 		},
 	}
 

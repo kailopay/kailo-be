@@ -37,7 +37,7 @@ type QuotePolicy struct {
 }
 
 func (p QuotePolicy) Create(now time.Time, amount entity.IDR, market MarketPrice) (Quote, error) {
-	if p.TTL <= 0 || p.MaxAge <= 0 || p.SpreadBPS < 0 || p.SpreadBPS > 10_000 || amount.Validate() != nil {
+	if p.TTL <= 0 || p.MaxAge <= 0 || p.SpreadBPS < 0 || p.SpreadBPS >= 10_000 || amount.Validate() != nil {
 		return Quote{}, ErrInvalidQuote
 	}
 	now = now.UTC()
@@ -49,6 +49,8 @@ func (p QuotePolicy) Create(now time.Time, amount entity.IDR, market MarketPrice
 	if !ok || rate.Sign() <= 0 {
 		return Quote{}, ErrInvalidPrice
 	}
+	// Buy: customer pays IDR, receives XLM. Adding spread to the effective
+	// IDR-per-XLM rate yields fewer stroops than mid-market.
 	spreadMultiplier := new(big.Rat).SetFrac64(int64(10_000+p.SpreadBPS), 10_000)
 	adjustedRate := new(big.Rat).Mul(rate, spreadMultiplier)
 
@@ -73,10 +75,11 @@ func decimal(value *big.Rat) string {
 }
 
 // CreateReverse prices a sell order: exact XLM stroops in, whole IDR minor
-// units out. The adjusted rate applies identically to the buy side; the IDR
-// result is rounded down once so the platform never overquotes a payout.
+// units out. Sell subtracts spread so the customer receives less IDR than
+// mid-market and the platform never overquotes a payout. The IDR result is
+// rounded down once.
 func (p QuotePolicy) CreateReverse(now time.Time, assetAmount entity.Stroops, market MarketPrice) (Quote, error) {
-	if p.TTL <= 0 || p.MaxAge <= 0 || p.SpreadBPS < 0 || p.SpreadBPS > 10_000 || assetAmount.Validate() != nil {
+	if p.TTL <= 0 || p.MaxAge <= 0 || p.SpreadBPS < 0 || p.SpreadBPS >= 10_000 || assetAmount.Validate() != nil {
 		return Quote{}, ErrInvalidQuote
 	}
 	now = now.UTC()
@@ -88,8 +91,13 @@ func (p QuotePolicy) CreateReverse(now time.Time, assetAmount entity.Stroops, ma
 	if !ok || rate.Sign() <= 0 {
 		return Quote{}, ErrInvalidPrice
 	}
-	spreadMultiplier := new(big.Rat).SetFrac64(int64(10_000+p.SpreadBPS), 10_000)
+	// Sell: customer sells XLM for IDR. Subtracting spread yields less IDR
+	// than mid-market.
+	spreadMultiplier := new(big.Rat).SetFrac64(int64(10_000-p.SpreadBPS), 10_000)
 	adjustedRate := new(big.Rat).Mul(rate, spreadMultiplier)
+	if adjustedRate.Sign() <= 0 {
+		return Quote{}, ErrInvalidQuote
+	}
 
 	numerator := new(big.Int).Mul(big.NewInt(int64(assetAmount)), adjustedRate.Num())
 	idrMinor := new(big.Int).Quo(numerator, new(big.Int).Mul(adjustedRate.Denom(), big.NewInt(int64(entity.StroopsPerXLM))))
