@@ -388,3 +388,16 @@ func TestSEP24InteractiveDepositCollectsMissingAmount(t *testing.T) {
 		t.Fatalf("deposit amount = %d, want 100000", transfers.lastDeposit.AmountMinor)
 	}
 }
+
+func TestSEP24AssetAmountValidation(t *testing.T) {
+	for _, valid := range []string{"1", "0.1", "1.2345678", "1000"} {
+		if !validAssetAmount(valid) {
+			t.Errorf("validAssetAmount(%q) = false, want true", valid)
+		}
+	}
+	for _, invalid := range []string{"", "0", "0.000", ".5", "5.", "1.23456789", "-1", "+1", "1e3", "Inf", "NaN", "1,5", "  "} {
+		if validAssetAmount(invalid) {
+			t.Errorf("validAssetAmount(%q) = true, want false", invalid)
+		}
+	}
+}

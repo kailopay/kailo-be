@@ -640,22 +640,28 @@ func mapInteractiveRepositoryError(err error) error {
 }
 
 // validAssetAmount accepts a positive decimal with at most seven places, the
-// Stellar precision limit.
+// Stellar precision limit. Digits only: no signs, exponents, or Inf values.
 func validAssetAmount(value string) bool {
 	value = strings.TrimSpace(value)
 	if value == "" {
 		return false
 	}
-	dot := strings.IndexByte(value, '.')
-	if dot >= 0 {
-		if len(value)-dot-1 == 0 || len(value)-dot-1 > 7 {
-			return false
-		}
-	} else if dot == -1 && len(value) == 0 {
+	parts := strings.Split(value, ".")
+	if len(parts) > 2 || parts[0] == "" || (len(parts) == 2 && (parts[1] == "" || len(parts[1]) > 7)) {
 		return false
 	}
-	parsed, err := strconv.ParseFloat(value, 64)
-	return err == nil && parsed > 0
+	nonZero := false
+	for _, part := range parts {
+		for _, character := range part {
+			if character < '0' || character > '9' {
+				return false
+			}
+			if character != '0' {
+				nonZero = true
+			}
+		}
+	}
+	return nonZero
 }
 
 func validClassicAccount(account string) bool {
