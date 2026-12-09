@@ -67,12 +67,49 @@ func TestSubmitClassifiesHorizonRejections(t *testing.T) {
 		status     int
 		body       string
 		wantResult usecase.SubmissionResult
+		wantError  string
 	}{
-		{"sequence conflict is retryable", http.StatusBadRequest,
-			`{"error":{"extras":{"result_codes":{"transaction":"tx_bad_seq"}}}}`, usecase.SubmissionRetryable},
-		{"other rejection is permanent", http.StatusBadRequest,
-			`{"error":{"extras":{"result_codes":{"transaction":"tx_no_account"}}}}`, usecase.SubmissionPermanent},
-		{"server error is unknown", http.StatusBadGateway, `{}`, usecase.SubmissionUnknown},
+		{
+			name:       "sequence conflict is retryable",
+			status:     http.StatusBadRequest,
+			body:       `{"type":"https://stellar.org/horizon-errors/transaction_failed","title":"Transaction Failed","status":400,"detail":"The transaction failed when submitted to the stellar network.","extras":{"envelope_xdr":"AAAA","result_codes":{"transaction":"tx_bad_seq","operations":["op_bad_seq"]},"result_xdr":"AAAAAAAAAGT////7AAAAAA=="}}`,
+			wantResult: usecase.SubmissionRetryable,
+			wantError:  "Stellar sequence conflict",
+		},
+		{
+			name:       "insufficient fee is retryable",
+			status:     http.StatusBadRequest,
+			body:       `{"type":"https://stellar.org/horizon-errors/transaction_failed","title":"Transaction Failed","status":400,"detail":"The transaction failed when submitted to the stellar network.","extras":{"envelope_xdr":"AAAA","result_codes":{"transaction":"tx_insufficient_fee"},"result_xdr":"AAAAAAAAAGT////5AAAAAA=="}}`,
+			wantResult: usecase.SubmissionRetryable,
+			wantError:  "Stellar fee too low",
+		},
+		{
+			name:       "too late is retryable",
+			status:     http.StatusBadRequest,
+			body:       `{"type":"https://stellar.org/horizon-errors/transaction_failed","title":"Transaction Failed","status":400,"detail":"The transaction failed when submitted to the stellar network.","extras":{"envelope_xdr":"AAAA","result_codes":{"transaction":"tx_too_late"},"result_xdr":"AAAAAAAAAGT////4AAAAAA=="}}`,
+			wantResult: usecase.SubmissionRetryable,
+			wantError:  "Stellar transaction time bounds expired",
+		},
+		{
+			name:       "rate limit is retryable",
+			status:     http.StatusTooManyRequests,
+			body:       `{"type":"https://stellar.org/horizon-errors/rate_limit_exceeded","title":"Rate Limit Exceeded","status":429,"detail":"The rate limit for the requesting IP address is over its alloted limit."}`,
+			wantResult: usecase.SubmissionRetryable,
+			wantError:  "Horizon rate limited",
+		},
+		{
+			name:       "other rejection is permanent",
+			status:     http.StatusBadRequest,
+			body:       `{"type":"https://stellar.org/horizon-errors/transaction_failed","title":"Transaction Failed","status":400,"detail":"The transaction failed when submitted to the stellar network.","extras":{"envelope_xdr":"AAAA","result_codes":{"transaction":"tx_failed","operations":["op_no_destination"]},"result_xdr":"AAAAAAAAAGT/////AAAAAEAAAAAAAAAAB/////QAAAAA="}}`,
+			wantResult: usecase.SubmissionPermanent,
+			wantError:  "Stellar transaction rejected",
+		},
+		{
+			name:       "server error is unknown",
+			status:     http.StatusBadGateway,
+			body:       `{"type":"https://stellar.org/horizon-errors/server_error","title":"Internal Server Error","status":502}`,
+			wantResult: usecase.SubmissionUnknown,
+		},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
@@ -85,7 +122,10 @@ func TestSubmitClassifiesHorizonRejections(t *testing.T) {
 				t.Fatalf("Submit() error = %v", err)
 			}
 			if submission.Result != testCase.wantResult {
-				t.Fatalf("result = %q, want %q", submission.Result, testCase.wantResult)
+				t.Fatalf("result = %q, want %q (safe=%q)", submission.Result, testCase.wantResult, submission.SafeError)
+			}
+			if testCase.wantError != "" && submission.SafeError != testCase.wantError {
+				t.Fatalf("safe error = %q, want %q", submission.SafeError, testCase.wantError)
 			}
 		})
 	}

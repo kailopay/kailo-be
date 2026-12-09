@@ -166,14 +166,16 @@ func (c *Client) Submit(ctx context.Context, transaction usecase.BuiltTransactio
 	if err != nil {
 		return usecase.Submission{Result: usecase.SubmissionUnknown, SafeError: "Horizon submission unavailable"}, err
 	}
+	if status == http.StatusTooManyRequests {
+		return usecase.Submission{Result: usecase.SubmissionRetryable, SafeError: "Horizon rate limited"}, nil
+	}
 	if status >= 500 {
 		return usecase.Submission{Result: usecase.SubmissionUnknown, SafeError: "Horizon server error"}, nil
 	}
 	if status < 200 || status >= 300 {
-		// A rejected sequence is a definitive pre-application failure: the
-		// transaction never reached the ledger and rebuilding is safe.
-		if status < 500 && transactionResultCode(body) == "tx_bad_seq" {
-			return usecase.Submission{Result: usecase.SubmissionRetryable, SafeError: "Stellar sequence conflict"}, nil
+		codes := horizonResultCodes(body)
+		if status < 500 && codes.retryable() {
+			return usecase.Submission{Result: usecase.SubmissionRetryable, SafeError: codes.safeError()}, nil
 		}
 		return usecase.Submission{Result: usecase.SubmissionPermanent, SafeError: "Stellar transaction rejected"}, nil
 	}
@@ -222,20 +224,66 @@ func (c *Client) FindByHash(ctx context.Context, hash string) (usecase.Submissio
 	return usecase.Submission{Result: usecase.SubmissionConfirmed, LedgerAt: ledgerAt.UTC()}, nil
 }
 
-func transactionResultCode(body []byte) string {
-	var payload struct {
+type horizonCodes struct {
+	Transaction string
+	Operations  []string
+}
+
+func horizonResultCodes(body []byte) horizonCodes {
+	// Horizon RFC 7807 problem details expose result codes at top-level extras.
+	var top struct {
+		Extras struct {
+			ResultCodes struct {
+				Transaction string   `json:"transaction"`
+				Operations  []string `json:"operations"`
+			} `json:"result_codes"`
+		} `json:"extras"`
+	}
+	if err := json.Unmarshal(body, &top); err == nil && (top.Extras.ResultCodes.Transaction != "" || len(top.Extras.ResultCodes.Operations) > 0) {
+		return horizonCodes{Transaction: top.Extras.ResultCodes.Transaction, Operations: top.Extras.ResultCodes.Operations}
+	}
+	// Tolerate older nested fixtures.
+	var nested struct {
 		Error struct {
 			Extras struct {
 				ResultCodes struct {
-					Transaction string `json:"transaction"`
+					Transaction string   `json:"transaction"`
+					Operations  []string `json:"operations"`
 				} `json:"result_codes"`
 			} `json:"extras"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return ""
+	if err := json.Unmarshal(body, &nested); err == nil {
+		return horizonCodes{Transaction: nested.Error.Extras.ResultCodes.Transaction, Operations: nested.Error.Extras.ResultCodes.Operations}
 	}
-	return payload.Error.Extras.ResultCodes.Transaction
+	return horizonCodes{}
+}
+
+func (c horizonCodes) retryable() bool {
+	switch c.Transaction {
+	case "tx_bad_seq", "tx_insufficient_fee", "tx_too_late":
+		return true
+	}
+	for _, op := range c.Operations {
+		switch op {
+		case "op_bad_seq":
+			return true
+		}
+	}
+	return false
+}
+
+func (c horizonCodes) safeError() string {
+	switch c.Transaction {
+	case "tx_bad_seq":
+		return "Stellar sequence conflict"
+	case "tx_insufficient_fee":
+		return "Stellar fee too low"
+	case "tx_too_late":
+		return "Stellar transaction time bounds expired"
+	default:
+		return "Stellar transaction rejected"
+	}
 }
 
 func (c *Client) SpendableBalance(ctx context.Context, accountID string) (entity.Stroops, error) {
@@ -525,4 +573,77 @@ func stroops(decimal string) (int64, error) {
 		return 0, errors.New("XLM amount exceeds stroop precision")
 	}
 	return value.Num().Int64(), nil
+}
+
+func (c *Client) RecentPaymentsAfter(ctx context.Context, accountID, cursor string, limit int) ([]ObservedPayment, string, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	path := fmt.Sprintf("/accounts/%s/payments?order=asc&limit=%d&join=transactions", url.PathEscape(accountID), limit)
+	if strings.TrimSpace(cursor) != "" {
+		path += "&cursor=" + url.QueryEscape(cursor)
+	}
+	request, err := c.request(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return nil, cursor, err
+	}
+	status, body, err := c.do(request)
+	if err != nil {
+		return nil, cursor, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, cursor, fmt.Errorf("reading Stellar payment history: status %d", status)
+	}
+	var payload struct {
+		Embedded struct {
+			Records []struct {
+				PagingToken     string `json:"paging_token"`
+				Type            string `json:"type"`
+				TransactionHash string `json:"transaction_hash"`
+				From            string `json:"from"`
+				To              string `json:"to"`
+				AssetType       string `json:"asset_type"`
+				AssetCode       string `json:"asset_code"`
+				AssetIssuer     string `json:"asset_issuer"`
+				Amount          string `json:"amount"`
+				Transaction     struct {
+					Memo      string `json:"memo"`
+					Successful bool   `json:"successful"`
+					CreatedAt string `json:"created_at"`
+				} `json:"transaction"`
+			} `json:"records"`
+		} `json:"_embedded"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, cursor, errors.New("invalid Horizon payments response")
+	}
+	payments := make([]ObservedPayment, 0, len(payload.Embedded.Records))
+	next := cursor
+	for _, record := range payload.Embedded.Records {
+		if record.PagingToken != "" {
+			next = record.PagingToken
+		}
+		if record.Type != "payment" || (record.AssetType != "native" && record.AssetType != "credit_alphanum4" && record.AssetType != "credit_alphanum12") {
+			continue
+		}
+		if !record.Transaction.Successful {
+			continue
+		}
+		amount, err := stroops(record.Amount)
+		if err != nil {
+			continue
+		}
+		ledgerAt, _ := time.Parse(time.RFC3339Nano, record.Transaction.CreatedAt)
+		payments = append(payments, ObservedPayment{
+			TransactionHash: record.TransactionHash,
+			From:            record.From,
+			To:              record.To,
+			AssetCode:       record.AssetCode,
+			AssetIssuer:     record.AssetIssuer,
+			Amount:          entity.Stroops(amount),
+			Memo:            record.Transaction.Memo,
+			LedgerAt:        ledgerAt.UTC(),
+		})
+	}
+	return payments, next, nil
 }
