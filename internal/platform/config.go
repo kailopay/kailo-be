@@ -281,7 +281,7 @@ func Load() (Config, error) {
 			Offramp: OfframpConfig{
 				DepositAccount: strings.TrimSpace(v.GetString("offramp.deposit_account")),
 				DepositExpiry:  v.GetDuration("offramp.deposit_expiry"),
-				PayoutMode:     OfframpPayoutModeSimulated,
+				PayoutMode:     strings.ToLower(strings.TrimSpace(v.GetString("offramp.payout_mode"))),
 			},
 			Onramp: OnrampConfig{
 				QuoteTTL:       v.GetDuration("onramp.quote_ttl"),
@@ -310,6 +310,11 @@ func Load() (Config, error) {
 				TreasuryAccount:        v.GetString("stellar.treasury_account"),
 				OperatingBufferStroops: v.GetInt64("stellar.operating_buffer_stroops"),
 				MaxBaseFee:             v.GetInt64("stellar.max_base_fee"),
+				AllowClawback:          v.GetBool("stellar.allow_clawback"),
+				RequireMultisig:        v.GetBool("stellar.require_multisig"),
+				AssetAuthRequired:      v.GetBool("stellar.asset_auth_required"),
+				AssetAuthRevocable:     v.GetBool("stellar.asset_auth_revocable"),
+				AssetClawbackEnabled:   v.GetBool("stellar.asset_clawback_enabled"),
 				Timeout:                v.GetDuration("stellar.timeout"),
 			},
 			Worker: WorkerConfig{
@@ -359,6 +364,25 @@ func LoadWorkerDepositSecret() (string, error) {
 		return "", errors.New("OFFRAMP_DEPOSIT_SECRET is required for the settlement worker")
 	}
 	return secret, nil
+}
+
+// LoadWorkerTreasurySecondarySecret returns the optional second treasury signer
+// used when the account has a multi-signature threshold.
+func LoadWorkerTreasurySecondarySecret() (string, error) {
+	return workerSecret("stellar.treasury_secondary_secret")
+}
+
+// LoadWorkerDepositSecondarySecret returns the optional second deposit signer.
+func LoadWorkerDepositSecondarySecret() (string, error) {
+	return workerSecret("offramp.deposit_secondary_secret")
+}
+
+func workerSecret(key string) (string, error) {
+	v, err := loadSettings()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(v.GetString(key)), nil
 }
 
 // LoadWorkerTreasurySecret reads the worker-only Stellar treasury signing key.
@@ -426,6 +450,9 @@ func (c Config) Validate() error {
 		}
 		if mode := strings.TrimSpace(c.Week1.Offramp.PayoutMode); mode != "" && mode != OfframpPayoutModeDisabled {
 			return errors.New("simulated payout mode is not allowed outside local")
+		}
+		if c.Week1.Stellar.AllowClawback && !c.Week1.Stellar.RequireMultisig {
+			return errors.New("production clawback requires multi-signature accounts")
 		}
 	}
 	if err := c.Anchor.Validate(c.App.Environment); err != nil {
@@ -763,6 +790,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("minio.region", "us-east-1")
 	v.SetDefault("minio.use_ssl", false)
 	v.SetDefault("offramp.deposit_expiry", 24*time.Hour)
+	v.SetDefault("offramp.payout_mode", OfframpPayoutModeSimulated)
 	v.SetDefault("onramp.quote_ttl", 5*time.Minute)
 	v.SetDefault("onramp.quote_max_age", 2*time.Minute)
 	v.SetDefault("onramp.quote_spread_bps", 0)
@@ -779,6 +807,11 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("stellar.network_passphrase", StellarTestnetPassphrase)
 	v.SetDefault("stellar.operating_buffer_stroops", int64(10_000_000))
 	v.SetDefault("stellar.max_base_fee", int64(1_000))
+	v.SetDefault("stellar.allow_clawback", true)
+	v.SetDefault("stellar.require_multisig", false)
+	v.SetDefault("stellar.asset_auth_required", true)
+	v.SetDefault("stellar.asset_auth_revocable", true)
+	v.SetDefault("stellar.asset_clawback_enabled", true)
 	v.SetDefault("stellar.timeout", 10*time.Second)
 	v.SetDefault("worker.poll_interval", time.Second)
 	v.SetDefault("worker.lease_duration", 30*time.Second)
@@ -861,6 +894,7 @@ func environmentBindings() map[string]string {
 		"api_key.pepper":                           "API_KEY_PEPPER",
 		"offramp.deposit_account":                  "OFFRAMP_DEPOSIT_ACCOUNT",
 		"offramp.deposit_expiry":                   "OFFRAMP_DEPOSIT_EXPIRY",
+		"offramp.payout_mode":                      "OFFRAMP_PAYOUT_MODE",
 		"offramp.deposit_secret":                   "OFFRAMP_DEPOSIT_SECRET",
 		"onramp.quote_ttl":                         "QUOTE_TTL",
 		"onramp.quote_max_age":                     "QUOTE_MAX_AGE",
@@ -881,8 +915,15 @@ func environmentBindings() map[string]string {
 		"stellar.network_passphrase":               "STELLAR_NETWORK_PASSPHRASE",
 		"stellar.treasury_account":                 "STELLAR_TREASURY_ACCOUNT",
 		"stellar.treasury_secret":                  "STELLAR_TREASURY_SECRET",
+		"stellar.treasury_secondary_secret":        "STELLAR_TREASURY_SECONDARY_SECRET",
+		"offramp.deposit_secondary_secret":         "OFFRAMP_DEPOSIT_SECONDARY_SECRET",
 		"stellar.operating_buffer_stroops":         "STELLAR_OPERATING_BUFFER_STROOPS",
 		"stellar.max_base_fee":                     "STELLAR_MAX_BASE_FEE",
+		"stellar.allow_clawback":                   "STELLAR_ALLOW_CLAWBACK",
+		"stellar.require_multisig":                 "STELLAR_REQUIRE_MULTISIG",
+		"stellar.asset_auth_required":              "ASSET_AUTH_REQUIRED",
+		"stellar.asset_auth_revocable":             "ASSET_AUTH_REVOCABLE",
+		"stellar.asset_clawback_enabled":           "ASSET_CLAWBACK_ENABLED",
 		"stellar.timeout":                          "STELLAR_TIMEOUT",
 		"worker.poll_interval":                     "WORKER_POLL_INTERVAL",
 		"worker.lease_duration":                    "WORKER_LEASE_DURATION",

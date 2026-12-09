@@ -2786,6 +2786,9 @@ components:
             max_amount: {type: string, description: Maximum amount in KXLM units.}
             fee_fixed: {type: number, minimum: 0}
             fee_percent: {type: number, minimum: 0}
+            auth_required: {type: boolean}
+            auth_revocable: {type: boolean}
+            clawback_enabled: {type: boolean}
     SEP24DepositRequest:
       type: object
       additionalProperties: false

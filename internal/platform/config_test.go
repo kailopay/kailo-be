@@ -157,7 +157,7 @@ func TestLoadKeepsPersonaApprovalFlagDisabledByDefault(t *testing.T) {
 	}
 }
 
-func TestLoadIgnoresOfframpPayoutModeEnvironmentOverride(t *testing.T) {
+func TestLoadReadsOfframpPayoutModeEnvironmentOverride(t *testing.T) {
 	setValidAuthEnv(t)
 	t.Setenv("APP_ENV", "test")
 	t.Setenv("DATABASE_DSN", "host=test-db user=tester password=secret dbname=test port=5432")
@@ -167,8 +167,8 @@ func TestLoadIgnoresOfframpPayoutModeEnvironmentOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if cfg.Week1.Offramp.PayoutMode != OfframpPayoutModeSimulated {
-		t.Fatalf("payout mode = %q, want hard-coded %q", cfg.Week1.Offramp.PayoutMode, OfframpPayoutModeSimulated)
+	if cfg.Week1.Offramp.PayoutMode != OfframpPayoutModeDisabled {
+		t.Fatalf("payout mode = %q, want %q", cfg.Week1.Offramp.PayoutMode, OfframpPayoutModeDisabled)
 	}
 }
 
@@ -659,5 +659,24 @@ func TestLoadRejectsUnsafeProductionEmailAndPayout(t *testing.T) {
 	t.Setenv("GMAIL_APP_PASSWORD", "app-password")
 	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "simulated payout") {
 		t.Fatalf("Load(simulated payout) error = %v, want payout rejection", err)
+	}
+}
+
+func TestProductionClawbackRequiresMultisig(t *testing.T) {
+	setValidAuthEnv(t)
+	t.Setenv("APP_ENV", "production")
+	t.Setenv("DATABASE_DSN", "postgres://postgres:postgres@db:5432/kailopay?sslmode=verify-full&TimeZone=UTC")
+	t.Setenv("EMAIL_PROVIDER", "gmail")
+	t.Setenv("GMAIL_USERNAME", "ops@example.com")
+	t.Setenv("GMAIL_APP_PASSWORD", "app-password")
+	t.Setenv("OFFRAMP_PAYOUT_MODE", "disabled")
+	t.Setenv("STELLAR_ALLOW_CLAWBACK", "true")
+	t.Setenv("STELLAR_REQUIRE_MULTISIG", "false")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "multi-signature") {
+		t.Fatalf("Load() error = %v, want multisig requirement", err)
+	}
+	t.Setenv("STELLAR_REQUIRE_MULTISIG", "true")
+	if _, err := Load(); err != nil {
+		t.Fatalf("Load(multisig enabled) error = %v", err)
 	}
 }

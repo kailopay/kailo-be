@@ -19,6 +19,17 @@ worker starts `stellar.New` with `ExpectedSignerAddress`; a secret whose derived
 address differs from the configured account aborts startup. Keys are never
 reused across roles.
 
+Multi-signature accounts can supply an optional second signer with
+`STELLAR_TREASURY_SECONDARY_SECRET` and `OFFRAMP_DEPOSIT_SECONDARY_SECRET`.
+When `STELLAR_REQUIRE_MULTISIG=true`, the worker refuses to start unless both
+secondary secrets are present and Horizon reports at least two weighted signers
+and a medium threshold of 2 for both operational accounts. Transactions are
+signed with both keys.
+
+Clawback is gated by `STELLAR_ALLOW_CLAWBACK`. Production refuses to start with
+clawback enabled unless `STELLAR_REQUIRE_MULTISIG=true`. Disable clawback only
+if the off-ramp retirement flow is intentionally unavailable.
+
 **Known sandbox limitation:** the treasury account is also the KXLM issuer. A
 production deployment should split the issuer (supply) from the treasury
 (working balance) and move both to multi-signer accounts; the code path accepts

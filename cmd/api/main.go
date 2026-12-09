@@ -357,6 +357,9 @@ func run(ctx context.Context) error {
 		DepositMaxAmountMinor: cfg.Week1.Onramp.MaxIDR,
 		CookieSecure:          cfg.Auth.CookieSecure,
 		AllowedOrigins:        cfg.HTTP.AllowedOrigins,
+		AssetAuthRequired:     cfg.Week1.Stellar.AssetAuthRequired,
+		AssetAuthRevocable:    cfg.Week1.Stellar.AssetAuthRevocable,
+		AssetClawbackEnabled:  cfg.Week1.Stellar.AssetClawbackEnabled,
 	}
 	sep24Handler := httpapi.NewSep24Handler(sep24Service, sep24Config, appLogger)
 	sep24InteractiveRepository := repository.NewSEP24InteractiveRepository(db)

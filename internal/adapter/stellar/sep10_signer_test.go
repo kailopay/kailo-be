@@ -301,3 +301,22 @@ func TestSEP10ClientDomainParsesSigningKey(t *testing.T) {
 		t.Fatal("ParseStellarTomlSigningKey() accepted empty metadata")
 	}
 }
+
+func TestValidateAccountPolicyRequiresSignersAndThreshold(t *testing.T) {
+	account := "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
+	good := sep10AccountLoaderFake{exists: true, threshold: 2, signers: map[string]int32{
+		"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF": 1,
+		"GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB": 1,
+	}}
+	if err := ValidateAccountPolicy(context.Background(), good, account, 2, 2); err != nil {
+		t.Fatalf("ValidateAccountPolicy(good) error = %v", err)
+	}
+	single := sep10AccountLoaderFake{exists: true, threshold: 1, signers: map[string]int32{account: 1}}
+	if err := ValidateAccountPolicy(context.Background(), single, account, 2, 2); err == nil {
+		t.Fatal("ValidateAccountPolicy(single signer) succeeded")
+	}
+	missing := sep10AccountLoaderFake{exists: false}
+	if err := ValidateAccountPolicy(context.Background(), missing, account, 2, 2); err == nil {
+		t.Fatal("ValidateAccountPolicy(missing account) succeeded")
+	}
+}

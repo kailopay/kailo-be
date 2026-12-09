@@ -34,6 +34,9 @@ type Sep24Config struct {
 	DepositMaxAmountMinor int64
 	CookieSecure          bool
 	AllowedOrigins        []string
+	AssetAuthRequired     bool
+	AssetAuthRevocable    bool
+	AssetClawbackEnabled  bool
 }
 
 type Sep24Service interface {
@@ -136,6 +139,8 @@ func (h *Sep24Handler) Info(c *gin.Context) {
 			"enabled": true, "min_amount": sep24DepositMinAsset,
 			"max_amount": sep24DepositMaxAsset,
 			"fee_fixed":  0, "fee_percent": 0,
+			"auth_required": h.config.AssetAuthRequired, "auth_revocable": h.config.AssetAuthRevocable,
+			"clawback_enabled": h.config.AssetClawbackEnabled,
 		}},
 		"withdraw": gin.H{usecase.KXLMAssetCode: gin.H{
 			"enabled": true, "min_amount": sep24WithdrawMinAsset,

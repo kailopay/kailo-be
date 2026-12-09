@@ -62,6 +62,11 @@ type StellarConfig struct {
 	TreasuryAccount        string
 	OperatingBufferStroops int64
 	MaxBaseFee             int64
+	AllowClawback          bool
+	RequireMultisig        bool
+	AssetAuthRequired      bool
+	AssetAuthRevocable     bool
+	AssetClawbackEnabled   bool
 	Timeout                time.Duration
 }
 

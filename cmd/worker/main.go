@@ -96,10 +96,16 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("loading treasury secret: %w", err)
 	}
+	treasurySecondary, err := platform.LoadWorkerTreasurySecondarySecret()
+	if err != nil {
+		return fmt.Errorf("loading treasury secondary secret: %w", err)
+	}
 	httpClient := &http.Client{Timeout: cfg.Week1.Stellar.Timeout}
 	network, err := stellaradapter.New(stellaradapter.Config{HorizonURL: cfg.Week1.Stellar.HorizonURL,
 		NetworkPassphrase: cfg.Week1.Stellar.NetworkPassphrase, TreasurySecret: treasurySecret,
+		SecondarySecret:       treasurySecondary,
 		ExpectedSignerAddress: cfg.Week1.Stellar.TreasuryAccount,
+		AllowClawback:         cfg.Week1.Stellar.AllowClawback,
 		HTTPClient:            httpClient, TransactionTimeout: cfg.Week1.Worker.SubmissionTimeout,
 		MaxBaseFee: cfg.Week1.Stellar.MaxBaseFee})
 	if err != nil {
@@ -109,9 +115,29 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("loading deposit secret: %w", err)
 	}
+	depositSecondary, err := platform.LoadWorkerDepositSecondarySecret()
+	if err != nil {
+		return fmt.Errorf("loading deposit secondary secret: %w", err)
+	}
+	if cfg.Week1.Stellar.RequireMultisig && (treasurySecondary == "" || depositSecondary == "") {
+		return errors.New("multi-signature custody requires treasury and deposit secondary secrets")
+	}
+	if cfg.Week1.Stellar.RequireMultisig {
+		loader, loaderErr := stellaradapter.NewHorizonSEP10AccountLoader(cfg.Week1.Stellar.HorizonURL, httpClient)
+		if loaderErr != nil {
+			return fmt.Errorf("creating account policy loader: %w", loaderErr)
+		}
+		for _, account := range []string{cfg.Week1.Stellar.TreasuryAccount, cfg.Week1.Offramp.DepositAccount} {
+			if policyErr := stellaradapter.ValidateAccountPolicy(ctx, loader, account, 2, 2); policyErr != nil {
+				return fmt.Errorf("validating Stellar account policy: %w", policyErr)
+			}
+		}
+	}
 	retirementNetwork, err := stellaradapter.New(stellaradapter.Config{HorizonURL: cfg.Week1.Stellar.HorizonURL,
 		NetworkPassphrase: cfg.Week1.Stellar.NetworkPassphrase, TreasurySecret: depositSecret,
+		SecondarySecret:       depositSecondary,
 		ExpectedSignerAddress: cfg.Week1.Offramp.DepositAccount,
+		AllowClawback:         cfg.Week1.Stellar.AllowClawback,
 		HTTPClient:            httpClient, TransactionTimeout: cfg.Week1.Worker.SubmissionTimeout,
 		MaxBaseFee: cfg.Week1.Stellar.MaxBaseFee})
 	if err != nil {

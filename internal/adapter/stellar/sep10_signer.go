@@ -419,6 +419,35 @@ func (l *HorizonSEP10AccountLoader) LoadSigners(ctx context.Context, accountID s
 	return signers, uint8(threshold), true, nil
 }
 
+// ValidateAccountPolicy verifies that an operational account has at least the
+// configured number of weighted signers and medium threshold. It is used at
+// worker startup when the deployment requires multi-signature custody.
+func ValidateAccountPolicy(ctx context.Context, loader SEP10AccountLoader, account string, minSigners int, minThreshold uint8) error {
+	if loader == nil || minSigners <= 0 || minThreshold == 0 {
+		return errors.New("valid account policy requirements are required")
+	}
+	signers, threshold, exists, err := loader.LoadSigners(ctx, account)
+	if err != nil {
+		return fmt.Errorf("loading account signers: %w", err)
+	}
+	if !exists {
+		return fmt.Errorf("operational account %s does not exist", account)
+	}
+	weighted := 0
+	for signer, weight := range signers {
+		if strings.HasPrefix(signer, "G") && weight > 0 {
+			weighted++
+		}
+	}
+	if weighted < minSigners {
+		return fmt.Errorf("account %s has %d weighted signers, need at least %d", account, weighted, minSigners)
+	}
+	if threshold < minThreshold {
+		return fmt.Errorf("account %s medium threshold %d is below %d", account, threshold, minThreshold)
+	}
+	return nil
+}
+
 var (
 	_ usecase.SEP10Signer          = (*SEP10Signer)(nil)
 	_ SEP10ClientDomainKeyResolver = (*SEP10ClientDomainResolver)(nil)

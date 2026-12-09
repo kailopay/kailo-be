@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -287,5 +288,64 @@ func TestNewRejectsMismatchedSignerAndMissingNetwork(t *testing.T) {
 	}
 	if _, err := New(base); err != nil {
 		t.Fatalf("New(valid) error = %v", err)
+	}
+}
+
+func TestBuildSignsWithTheSecondaryTreasuryKey(t *testing.T) {
+	primary := keypair.MustRandom()
+	secondary := keypair.MustRandom()
+	destination := keypair.MustRandom().Address()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, `{"sequence":"12345","balances":[{"asset_type":"native","balance":"100.0000000","selling_liabilities":"0.0000000"}]}`)
+	}))
+	defer server.Close()
+	client, err := New(Config{HorizonURL: server.URL, NetworkPassphrase: "Test SDF Network ; September 2015",
+		TreasurySecret: primary.Seed(), SecondarySecret: secondary.Seed(), ExpectedSignerAddress: primary.Address(),
+		HTTPClient: server.Client(), TransactionTimeout: time.Minute})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	built, err := client.Build(context.Background(), usecase.Transfer{OrderID: "order-ms", Source: primary.Address(),
+		Destination: destination, Amount: 10_000_000})
+	if err != nil {
+		t.Fatalf("Build() error = %v", err)
+	}
+	parsed, err := txnbuild.TransactionFromXDR(built.Envelope)
+	if err != nil {
+		t.Fatalf("TransactionFromXDR() error = %v", err)
+	}
+	tx, ok := parsed.Transaction()
+	if !ok {
+		t.Fatal("envelope is not a classic transaction")
+	}
+	if len(tx.Signatures()) != 2 {
+		t.Fatalf("signatures = %d, want 2", len(tx.Signatures()))
+	}
+
+	duplicate := Config{HorizonURL: server.URL, NetworkPassphrase: "Test SDF Network ; September 2015",
+		TreasurySecret: primary.Seed(), SecondarySecret: primary.Seed(), HTTPClient: server.Client(), TransactionTimeout: time.Minute}
+	if _, err := New(duplicate); err == nil {
+		t.Fatal("New() accepted the same key twice")
+	}
+}
+
+func TestBuildRejectsClawbackWhenDisabled(t *testing.T) {
+	source := keypair.MustRandom()
+	holder := keypair.MustRandom().Address()
+	issuer := source.Address()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"sequence":"12345","flags":{"auth_revocable":true,"auth_clawback_enabled":true},"balances":[{"asset_type":"native","balance":"100.0000000","selling_liabilities":"0.0000000"}]}`)
+	}))
+	defer server.Close()
+	client, err := New(Config{HorizonURL: server.URL, NetworkPassphrase: "Test SDF Network ; September 2015",
+		TreasurySecret: source.Seed(), ExpectedSignerAddress: issuer, HTTPClient: server.Client(), TransactionTimeout: time.Minute,
+		AllowClawback: false})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	_, err = client.Build(context.Background(), usecase.Transfer{OrderID: "order-claw", Source: issuer,
+		AssetCode: usecase.KXLMAssetCode, AssetIssuer: issuer, ClawbackFrom: holder, Amount: 10_000_000})
+	if err == nil || !strings.Contains(err.Error(), "disabled") {
+		t.Fatalf("Build(clawback) error = %v, want disabled", err)
 	}
 }

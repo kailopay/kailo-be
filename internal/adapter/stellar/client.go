@@ -26,24 +26,29 @@ type Config struct {
 	HorizonURL            string
 	NetworkPassphrase     string
 	TreasurySecret        string
+	SecondarySecret       string
 	ExpectedSignerAddress string
 	HTTPClient            *http.Client
 	TransactionTimeout    time.Duration
 	// MaxBaseFee enables Horizon fee-statistics pricing when greater than the
 	// network minimum fee. Zero keeps the minimum fee (useful for tests).
 	MaxBaseFee int64
+	// AllowClawback gates the issuer clawback operation used by retirement.
+	AllowClawback bool
 }
 
 type Client struct {
-	baseURL    *url.URL
-	passphrase string
-	signer     *keypair.Full
-	httpClient *http.Client
-	txTimeout  time.Duration
-	maxBaseFee int64
-	feeMu      sync.Mutex
-	fee        int64
-	feeExpires time.Time
+	baseURL       *url.URL
+	passphrase    string
+	signer        *keypair.Full
+	signers       []*keypair.Full
+	httpClient    *http.Client
+	txTimeout     time.Duration
+	maxBaseFee    int64
+	allowClawback bool
+	feeMu         sync.Mutex
+	fee           int64
+	feeExpires    time.Time
 }
 
 func New(config Config) (*Client, error) {
@@ -58,8 +63,18 @@ func New(config Config) (*Client, error) {
 	if expected := strings.TrimSpace(config.ExpectedSignerAddress); expected != "" && signer.Address() != expected {
 		return nil, errors.New("stellar signer does not match the configured account")
 	}
+	signers := []*keypair.Full{signer}
+	if secondary := strings.TrimSpace(config.SecondarySecret); secondary != "" {
+		secondaryKey, secondaryErr := keypair.ParseFull(secondary)
+		if secondaryErr != nil || secondaryKey.Address() == signer.Address() {
+			return nil, errors.New("valid and distinct secondary Stellar signing secret is required")
+		}
+		signers = append(signers, secondaryKey)
+	}
 	client.passphrase = config.NetworkPassphrase
 	client.signer = signer
+	client.signers = signers
+	client.allowClawback = config.AllowClawback
 	client.txTimeout = config.TransactionTimeout
 	if config.MaxBaseFee > txnbuild.MinBaseFee {
 		client.maxBaseFee = config.MaxBaseFee
@@ -109,6 +124,9 @@ func (c *Client) Build(ctx context.Context, transfer usecase.Transfer) (usecase.
 	}
 	var operation txnbuild.Operation
 	if transfer.ClawbackFrom != "" {
+		if !c.allowClawback {
+			return usecase.BuiltTransaction{}, errors.New("issuer clawback is disabled")
+		}
 		if transfer.Destination != "" || asset.IsNative() || transfer.ClawbackFrom == c.signer.Address() {
 			return usecase.BuiltTransaction{}, errors.New("invalid Stellar clawback")
 		}
@@ -143,7 +161,7 @@ func (c *Client) Build(ctx context.Context, transfer usecase.Transfer) (usecase.
 	if err != nil {
 		return usecase.BuiltTransaction{}, fmt.Errorf("building Stellar transaction: %w", err)
 	}
-	signed, err := transaction.Sign(c.passphrase, c.signer)
+	signed, err := transaction.Sign(c.passphrase, c.signers...)
 	if err != nil {
 		return usecase.BuiltTransaction{}, fmt.Errorf("signing Stellar transaction: %w", err)
 	}
