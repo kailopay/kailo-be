@@ -171,8 +171,10 @@ func TestReserveAndCreatePersistsQRISAndBRIVAOrders(t *testing.T) {
 	if err := store.db.First(&treasury).Error; err != nil {
 		t.Fatalf("loading treasury: %v", err)
 	}
-	if treasury.ReservedStroops != 80_000_000 {
-		t.Fatalf("reserved stroops = %d, want 80000000", treasury.ReservedStroops)
+	// KXLM is issued by the treasury, so each reservation covers the native-XLM
+	// network fee reserve (10,000 stroops), not the full KXLM amount.
+	if treasury.ReservedStroops != 20_000 {
+		t.Fatalf("reserved stroops = %d, want 20000", treasury.ReservedStroops)
 	}
 }
 
@@ -645,7 +647,14 @@ func TestFailPermanentAppendsEventAndHoldsReservation(t *testing.T) {
 	if err := store.db.Where("order_id = ?", orderID).First(&reservation).Error; err != nil {
 		t.Fatalf("loading reservation: %v", err)
 	}
-	if reservation.Status != "reserved" {
-		t.Fatalf("reservation status = %s, want reserved (held for manual recovery)", reservation.Status)
+	if reservation.Status != "released" {
+		t.Fatalf("reservation status = %s, want released after permanent settlement failure", reservation.Status)
+	}
+	var treasury entity.TreasuryAccount
+	if err := store.db.Where("network = ? AND public_account = ?", "stellar_testnet", store.onramp.treasuryAccount).First(&treasury).Error; err != nil {
+		t.Fatalf("loading treasury: %v", err)
+	}
+	if treasury.ReservedStroops != 0 {
+		t.Fatalf("treasury reserved stroops = %d, want 0 after release", treasury.ReservedStroops)
 	}
 }

@@ -552,8 +552,9 @@ func appendPublicWebhookEvent(tx *gorm.DB, sourceOrderEventID, orderID, eventTyp
 }
 
 func (r *OnrampRepository) orderView(ctx context.Context, order entity.OrderRecord) (usecase.OrderView, error) {
-	view := usecase.OrderView{ID: order.ID, Status: entity.OrderStatus(order.Status), FiatAmountMinor: entity.IDR(order.FiatAmountMinor),
-		AssetAmount: entity.Stroops(order.AssetAmountStroops), QuoteRate: order.QuoteRate, QuoteAdjustedRate: order.QuoteAdjustedRate,
+	view := usecase.OrderView{ID: order.ID, Status: entity.OrderStatus(order.Status), AssetCode: order.AssetCode, AssetIssuer: order.AssetIssuer,
+		FiatAmountMinor: entity.IDR(order.FiatAmountMinor),
+		AssetAmount:     entity.Stroops(order.AssetAmountStroops), QuoteRate: order.QuoteRate, QuoteAdjustedRate: order.QuoteAdjustedRate,
 		QuoteSpreadBPS: order.QuoteSpreadBPS, QuoteSourceAt: order.QuoteSourceAt, QuoteExpiresAt: order.QuoteExpiresAt,
 		PaymentMethod: entity.PaymentMethod(derefStr(order.PaymentMethod)), CreatedAt: order.CreatedAt, UpdatedAt: order.UpdatedAt}
 	if order.StellarDestination != nil {

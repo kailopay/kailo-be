@@ -123,9 +123,18 @@ func (r *SettlementRepository) LoadIntent(ctx context.Context, intentID string) 
 }
 
 func (r *SettlementRepository) MarkSubmitted(ctx context.Context, intentID, hash string, now time.Time) error {
-	return r.db.WithContext(ctx).Model(&entity.StellarTransaction{}).Where("intent_id = ?", intentID).Updates(map[string]any{
-		"transaction_hash": hash, "status": "submitted", "attempt_count": gorm.Expr("attempt_count + 1"), "updated_at": now,
-	}).Error
+	res := r.db.WithContext(ctx).Model(&entity.StellarTransaction{}).
+		Where("intent_id = ? AND transaction_hash IS NULL AND status IN ?", intentID, []string{"pending", "unknown"}).
+		Updates(map[string]any{
+			"transaction_hash": hash, "status": "submitted", "attempt_count": gorm.Expr("attempt_count + 1"), "updated_at": now,
+		})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return fmt.Errorf("settlement submit fence rejected intent %s", intentID)
+	}
+	return nil
 }
 
 func (r *SettlementRepository) Confirm(ctx context.Context, intentID, hash string, ledgerAt time.Time) error {
@@ -209,11 +218,33 @@ func (r *SettlementRepository) FailPermanent(ctx context.Context, intentID, safe
 		}).Error; err != nil {
 			return err
 		}
-		if err := tx.Model(&entity.OrderRecord{}).Where("id = ? AND version = ?", order.ID, order.Version).Updates(map[string]any{
+		// Release reserved treasury liquidity so a permanent settlement failure
+		// does not strand funds.
+		var reservation entity.TreasuryReservation
+		resErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("order_id = ?", stellar.OrderID).First(&reservation).Error
+		if resErr != nil && !errors.Is(resErr, gorm.ErrRecordNotFound) {
+			return fmt.Errorf("locking treasury reservation: %w", resErr)
+		}
+		if resErr == nil && reservation.Status == "reserved" {
+			if err := tx.Model(&entity.TreasuryReservation{}).Where("id = ? AND status = ?", reservation.ID, "reserved").Updates(map[string]any{
+				"status": "released", "released_at": now, "updated_at": now,
+			}).Error; err != nil {
+				return fmt.Errorf("releasing treasury reservation: %w", err)
+			}
+			if err := tx.Model(&entity.TreasuryAccount{}).Where("id = ?", reservation.TreasuryID).
+				Update("reserved_stroops", gorm.Expr("reserved_stroops - ?", reservation.AmountStroops)).Error; err != nil {
+				return fmt.Errorf("restoring treasury balance: %w", err)
+			}
+		}
+		res := tx.Model(&entity.OrderRecord{}).Where("id = ? AND version = ?", order.ID, order.Version).Updates(map[string]any{
 			"status": entity.OrderStatusStellarFailed, "failure_code": "stellar_permanent_failure", "failure_stage": "stellar",
 			"failure_retryable": false, "version": order.Version + 1, "updated_at": now,
-		}).Error; err != nil {
-			return err
+		})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected != 1 {
+			return entity.ErrInvalidOrderState
 		}
 		if err := appendOrderEvent(tx, order.ID, order.Version+1, "stellar.failed", order.Status, string(entity.OrderStatusStellarFailed), now); err != nil {
 			return err
@@ -228,8 +259,35 @@ func (r *SettlementRepository) RetryLater(ctx context.Context, intentID string, 
 	if err := r.db.WithContext(ctx).Select("order_id").Where("intent_id = ?", intentID).First(&stellar).Error; err != nil {
 		return err
 	}
+	// Exponential backoff with cap; preserve explicit availableAt as minimum.
+	var msg entity.OutboxMessage
+	_ = r.db.WithContext(ctx).Where("topic = ? AND aggregate_id = ? AND processed_at IS NULL", "stellar.settle_onramp", stellar.OrderID).First(&msg).Error
+	backoff := time.Duration(1<<minInt(msg.Attempts, 6)) * 5 * time.Second
+	if backoff > time.Hour {
+		backoff = time.Hour
+	}
+	if backoff < 5*time.Second {
+		backoff = 5 * time.Second
+	}
+	candidate := time.Now().UTC().Add(backoff)
+	if availableAt.After(candidate) {
+		candidate = availableAt
+	}
+	updates := map[string]any{"available_at": candidate, "lease_owner": nil, "lease_until": nil, "last_error": safeError}
+	// Dead-letter when attempts are exhausted.
+	if msg.Attempts >= r.maxAttempts && r.maxAttempts > 0 {
+		updates["processed_at"] = time.Now().UTC()
+		updates["last_error"] = "dead_letter: " + safeError
+	}
 	return r.db.WithContext(ctx).Model(&entity.OutboxMessage{}).Where("topic = ? AND aggregate_id = ? AND processed_at IS NULL", "stellar.settle_onramp", stellar.OrderID).
-		Updates(map[string]any{"available_at": availableAt, "lease_owner": nil, "lease_until": nil, "last_error": safeError}).Error
+		Updates(updates).Error
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 // FinishOutbox marks a generic-topic outbox message processed without a
@@ -244,8 +302,16 @@ func (r *SettlementRepository) FinishOutbox(ctx context.Context, topic, aggregat
 // attempt rebuilds from the current account sequence. It must only be used for
 // Horizon responses that prove the transaction was never applied.
 func (r *SettlementRepository) ResetSubmitted(ctx context.Context, intentID, safeError string) error {
-	return r.db.WithContext(ctx).Model(&entity.StellarTransaction{}).Where("intent_id = ?", intentID).
-		Updates(map[string]any{"transaction_hash": nil, "status": "pending", "last_error": safeError, "updated_at": time.Now().UTC()}).Error
+	res := r.db.WithContext(ctx).Model(&entity.StellarTransaction{}).
+		Where("intent_id = ? AND status = ? AND transaction_hash IS NOT NULL", intentID, "submitted").
+		Updates(map[string]any{"transaction_hash": nil, "status": "pending", "last_error": safeError, "updated_at": time.Now().UTC()})
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected != 1 {
+		return fmt.Errorf("settlement reset fence rejected intent %s", intentID)
+	}
+	return nil
 }
 
 // ReleaseExpiredReservations releases inventory held by reservations whose
@@ -257,8 +323,9 @@ func (r *SettlementRepository) ReleaseExpiredReservations(ctx context.Context, n
 	err := r.tx.do(ctx, func(tx *gorm.DB) error {
 		var reservations []entity.TreasuryReservation
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
-			Where("status = ? AND expires_at < ?", "reserved", now).
-			Order("expires_at").Limit(limit).Find(&reservations).Error; err != nil {
+			Joins("JOIN orders ON orders.id = treasury_reservations.order_id").
+			Where("treasury_reservations.status = ? AND treasury_reservations.expires_at < ? AND orders.status = ?", "reserved", now, string(entity.OrderStatusPaymentPending)).
+			Order("treasury_reservations.expires_at").Limit(limit).Find(&reservations).Error; err != nil {
 			return fmt.Errorf("finding expired treasury reservations: %w", err)
 		}
 		for _, reservation := range reservations {

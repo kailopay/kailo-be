@@ -97,7 +97,17 @@ const expiredReservationBatchLimit = 100
 // ReleaseExpired releases treasury inventory held by reservations whose expiry
 // has passed and returns the number of released reservations.
 func (s *SettlementUsecase) ReleaseExpired(ctx context.Context) (int, error) {
-	return s.repository.ReleaseExpiredReservations(ctx, s.config.Now().UTC(), expiredReservationBatchLimit)
+	total := 0
+	for {
+		n, err := s.repository.ReleaseExpiredReservations(ctx, s.config.Now().UTC(), expiredReservationBatchLimit)
+		if err != nil {
+			return total, err
+		}
+		total += n
+		if n < expiredReservationBatchLimit {
+			return total, nil
+		}
+	}
 }
 
 func (s *SettlementUsecase) RunOnce(ctx context.Context, workerID string) (bool, error) {
