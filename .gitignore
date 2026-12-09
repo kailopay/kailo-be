@@ -44,3 +44,8 @@ go.work.sum
 
 /.minio-certs/*
 !/.minio-certs/.gitkeep
+
+# Playwright API e2e suite
+/e2e/node_modules/
+/e2e/playwright-report/
+/e2e/test-results/

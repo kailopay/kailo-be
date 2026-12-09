@@ -89,6 +89,71 @@ jobs:
       - name: Apply migrations and run integration suite
         run: go test -race ./internal/repository/ -count=1 -v
 
+  sdk:
+    name: sdk build + contract tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: kailo-sdk/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+          cache-dependency-path: kailo-sdk/pnpm-lock.yaml
+      - name: Install
+        working-directory: kailo-sdk
+        run: pnpm install --frozen-lockfile=false
+      - name: Build and test
+        working-directory: kailo-sdk
+        run: pnpm build && pnpm test
+
+  e2e-schema:
+    name: e2e schema (postgres)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: kailopay_e2e
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d kailopay_e2e"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      DATABASE_DSN: postgres://postgres:postgres@localhost:5432/kailopay_e2e?sslmode=disable&TimeZone=UTC
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: e2e/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+          cache-dependency-path: e2e/pnpm-lock.yaml
+      - name: Apply migrations
+        run: go run ./cmd/migrate
+      - name: Install e2e deps
+        working-directory: e2e
+        run: pnpm install --frozen-lockfile=false
+      - name: Run DB schema e2e
+        working-directory: e2e
+        env:
+          SKIP_API_CHECK: "1"
+          DATABASE_DSN: postgres://postgres:postgres@localhost:5432/kailopay_e2e?sslmode=disable&TimeZone=UTC
+        run: pnpm exec playwright test tests/schema.spec.ts
+
   secrets:
     name: secret scan
     runs-on: ubuntu-latest
