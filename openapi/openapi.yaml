@@ -2779,28 +2779,35 @@ components:
       properties:
         KXLM:
           type: object
-          required: [enabled, min_amount, max_amount, amount_unit, fiat_currency]
+          required: [enabled, min_amount, max_amount, fee_fixed, fee_percent]
           properties:
             enabled: {type: boolean}
-            min_amount: {type: number}
-            max_amount: {type: number}
-            amount_unit: {type: string, enum: [KXLM, idr_minor]}
-            fiat_currency: {type: string, enum: [IDR]}
+            min_amount: {type: string, description: Minimum amount in KXLM units.}
+            max_amount: {type: string, description: Maximum amount in KXLM units.}
+            fee_fixed: {type: number, minimum: 0}
+            fee_percent: {type: number, minimum: 0}
     SEP24DepositRequest:
       type: object
       additionalProperties: false
-      required: [asset_code, account]
+      required: [asset_code]
       properties:
         asset_code: {type: string, enum: [KXLM]}
+        amount:
+          type: string
+          pattern: '^[0-9]+(\.[0-9]{1,7})?$'
+          description: Optional KXLM deposit amount; the interactive flow collects it when omitted.
         amount_minor:
           type: string
           pattern: '^[1-9][0-9]*$'
-          description: Positive IDR minor units; required unless quote_id is supplied.
+          description: Sandbox IDR minor extension; required unless quote_id or amount is supplied.
         account:
           type: string
           minLength: 56
           maxLength: 56
-          description: Stellar testnet destination account.
+          description: Optional Stellar destination; defaults to the authenticated SEP-10 account.
+        asset_issuer:
+          type: string
+          description: Must match the configured KXLM issuer when present.
         memo: {type: string, maxLength: 28}
         memo_type: {type: string, enum: [text]}
         payment_method: {type: string, enum: [xendit, qris, bri_va]}
@@ -2844,7 +2851,7 @@ components:
         kind: {type: string, enum: [deposit, withdrawal]}
         status:
           type: string
-          enum: [pending_user_transfer_start, pending_anchor, pending_external, completed, expired, error]
+          enum: [incomplete, pending_user_transfer_start, pending_user_transfer_complete, pending_anchor, pending_stellar, pending_external, completed, refunded, expired, error]
         started_at: {type: string, format: date-time}
         updated_at: {type: string, format: date-time}
         stellar_transaction_id: {type: string}
@@ -2858,6 +2865,13 @@ components:
         amount_out: {type: string}
         quote_id: {type: string}
         external_transaction_id: {type: string}
+        amount_fee: {type: string, description: "Fee charged, zero for the sandbox."}
+        completed_at: {type: string, format: date-time}
+        message: {type: string, description: Human-readable failure reason for error states.}
+        refunded: {type: boolean}
+        deposit_memo: {type: string}
+        deposit_memo_type: {type: string, enum: [text, id, hash]}
+        payment_link_url: {type: string, format: uri}
         sandbox_disclosure:
           type: string
           description: Present for sandbox payout completion; states whether the KXLM clawback burn or a legacy native-XLM retirement was confirmed on Stellar testnet and that no real IDR moved.
@@ -2954,7 +2968,7 @@ components:
         decimals: {type: integer, minimum: 0}
     SEP38PriceResponse:
       type: object
-      required: [total_price, price, sell_asset, sell_amount, buy_asset, buy_amount]
+      required: [total_price, price, sell_asset, sell_amount, buy_asset, buy_amount, fee]
       properties:
         total_price: {type: string}
         price: {type: string}
@@ -2962,11 +2976,20 @@ components:
         sell_amount: {type: string}
         buy_asset: {type: string}
         buy_amount: {type: string}
+        fee:
+          $ref: '#/components/schemas/SEP38Fee'
+    SEP38Fee:
+      type: object
+      required: [total, asset]
+      properties:
+        total: {type: string}
+        asset: {type: string}
     SEP38QuoteRequest:
       type: object
       additionalProperties: false
-      required: [sell_asset, buy_asset]
+      required: [sell_asset, buy_asset, context]
       properties:
+        context: {type: string, enum: [sep6, sep24, sep31]}
         sell_asset: {type: string, description: Use iso4217:IDR or stellar:KXLM:<issuer_account>., example: "stellar:KXLM:<issuer_account>"}
         buy_asset: {type: string, description: Use iso4217:IDR or stellar:KXLM:<issuer_account>., example: "stellar:KXLM:<issuer_account>"}
         sell_amount:
@@ -2979,7 +3002,7 @@ components:
         buy_delivery_method: {type: string}
     SEP38QuoteResponse:
       type: object
-      required: [id, quote_id, sell_asset, buy_asset, sell_amount, buy_amount, price, expires_at]
+      required: [id, quote_id, sell_asset, buy_asset, sell_amount, buy_amount, price, total_price, fee, expires_at]
       properties:
         id: {type: string}
         quote_id: {type: string}
@@ -2988,6 +3011,9 @@ components:
         sell_amount: {type: string}
         buy_amount: {type: string}
         price: {type: string}
+        total_price: {type: string}
+        fee:
+          $ref: '#/components/schemas/SEP38Fee'
         spread_bps: {type: integer, minimum: 0}
         delivery_method: {type: string}
         sell_delivery_method: {type: string}
