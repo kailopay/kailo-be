@@ -241,10 +241,12 @@ type interactiveTransfersFake struct {
 	withdrawCalls int
 	view          Sep24TransactionView
 	lastWithdraw  Sep24WithdrawCommand
+	lastDeposit   Sep24DepositCommand
 }
 
-func (f *interactiveTransfersFake) StartDeposit(context.Context, Sep24DepositCommand) (Sep24TransactionView, error) {
+func (f *interactiveTransfersFake) StartDeposit(_ context.Context, command Sep24DepositCommand) (Sep24TransactionView, error) {
 	f.depositCalls++
+	f.lastDeposit = command
 	f.view = Sep24TransactionView{ID: "deposit-order", Kind: Sep24KindDeposit, Status: "pending_user_transfer_start"}
 	return f.view, nil
 }
@@ -360,5 +362,29 @@ func TestSEP24InteractiveCompleteReturnsSessionTransactionID(t *testing.T) {
 	}
 	if reloaded.Transaction == nil || reloaded.Transaction.ID != view.ID {
 		t.Fatalf("reloaded transaction = %+v, want id %q", reloaded.Transaction, view.ID)
+	}
+}
+
+func TestSEP24InteractiveDepositCollectsMissingAmount(t *testing.T) {
+	transfers := &interactiveTransfersFake{}
+	service := newInteractiveService(t, &interactiveSessionRepositoryFake{}, transfers, &interactiveKYCFake{approved: true})
+	view, err := service.Start(context.Background(), SEP10Principal{Account: "GACCOUNT"}, Sep24InteractiveRequest{
+		Kind: Sep24KindDeposit, AssetCode: KXLMAssetCode,
+	})
+	if err != nil {
+		t.Fatalf("Start(no amount) error = %v", err)
+	}
+	if view.AmountMinor != 0 {
+		t.Fatalf("deferred amount = %d, want 0", view.AmountMinor)
+	}
+	user := AuthenticatedUser{User: UserProfile{ID: "user-1", EmailVerified: true}, SessionID: "session-1"}
+	if _, err := service.Complete(context.Background(), view.ID, user, Sep24InteractiveCompletion{}); !errors.Is(err, ErrSEP24InvalidRequest) {
+		t.Fatalf("Complete(no amount) error = %v, want invalid request", err)
+	}
+	if _, err := service.Complete(context.Background(), view.ID, user, Sep24InteractiveCompletion{AmountMinor: 100_000}); err != nil {
+		t.Fatalf("Complete(collected amount) error = %v", err)
+	}
+	if transfers.lastDeposit.AmountMinor != 100_000 {
+		t.Fatalf("deposit amount = %d, want 100000", transfers.lastDeposit.AmountMinor)
 	}
 }

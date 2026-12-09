@@ -119,25 +119,28 @@ func (h *Sep24Handler) Federation(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"stellar_address": address, "memo": memo, "memo_type": "text"})
 }
 
+// SEP-24 amount bounds are expressed in KXLM units, as the protocol requires.
+// KailoPay quotes IDR internally, but wallets compare /info against the asset
+// amounts they send, so advertising fiat minor units here would be wrong.
+const (
+	sep24DepositMinAsset  = "0.1"
+	sep24DepositMaxAsset  = "1000"
+	sep24WithdrawMinAsset = "0.1"
+	sep24WithdrawMaxAsset = "1000"
+)
+
 // Info returns the static SEP-24 info payload.
 func (h *Sep24Handler) Info(c *gin.Context) {
-	depositMin := h.config.DepositMinAmountMinor
-	if depositMin <= 0 {
-		depositMin = 1
-	}
-	depositMax := h.config.DepositMaxAmountMinor
-	if depositMax <= 0 {
-		depositMax = 100000
-	}
 	c.JSON(http.StatusOK, gin.H{
 		"deposit": gin.H{usecase.KXLMAssetCode: gin.H{
-			"enabled": true, "min_amount": strconv.FormatInt(depositMin, 10),
-			"max_amount": strconv.FormatInt(depositMax, 10),
+			"enabled": true, "min_amount": sep24DepositMinAsset,
+			"max_amount": sep24DepositMaxAsset,
 			"fee_fixed":  0, "fee_percent": 0,
 		}},
 		"withdraw": gin.H{usecase.KXLMAssetCode: gin.H{
-			"enabled": true, "min_amount": "1", "max_amount": "100000",
-			"fee_fixed": 0, "fee_percent": 0,
+			"enabled": true, "min_amount": sep24WithdrawMinAsset,
+			"max_amount": sep24WithdrawMaxAsset,
+			"fee_fixed":  0, "fee_percent": 0,
 		}},
 	})
 }
@@ -431,7 +434,18 @@ func (h *Sep24Handler) InteractiveComplete(c *gin.Context) {
 		h.writeError(c, "linking SEP-24 interactive session", err)
 		return
 	}
-	input := usecase.Sep24InteractiveCompletion{DestinationToken: sep24FormValue(c, "destination_token")}
+	input := usecase.Sep24InteractiveCompletion{
+		DestinationToken: sep24FormValue(c, "destination_token"),
+		AssetAmount:      sep24FormValue(c, "amount"),
+	}
+	if raw := strings.TrimSpace(sep24FormValue(c, "amount_minor")); raw != "" {
+		amount, parseErr := parseIDRMinor(raw)
+		if parseErr != nil {
+			h.writeError(c, "completing SEP-24 interactive transaction", usecase.ErrSEP24InvalidRequest)
+			return
+		}
+		input.AmountMinor = entity.IDR(amount)
+	}
 	view, err := h.interactive.Complete(c.Request.Context(), c.Param("id"), user, input)
 	if err != nil {
 		h.writeError(c, "completing SEP-24 interactive transaction", err)
@@ -578,6 +592,7 @@ func (h *Sep24Handler) writeInteractiveHTML(c *gin.Context, view usecase.Sep24In
 		ShowForm       bool
 		NeedsReference bool
 		CSRF           string
+		NeedsAmount    bool
 	}
 	data := interactivePageData{
 		ID:             view.ID,
@@ -588,8 +603,9 @@ func (h *Sep24Handler) writeInteractiveHTML(c *gin.Context, view usecase.Sep24In
 		ShowForm:       showForm,
 		NeedsReference: view.Kind == usecase.Sep24KindWithdraw,
 		CSRF:           csrf,
+		NeedsAmount:    showForm && view.Kind == usecase.Sep24KindDeposit && view.AmountMinor <= 0,
 	}
-	const page = `<!doctype html><html><head><meta charset="utf-8"><title>KailoPay sandbox transfer</title></head><body><main><h1>KailoPay sandbox transfer</h1><p>{{.Message}}</p><p>Stellar testnet only. No real IDR moves. Off-ramp destinations are synthetic sandbox references.</p>{{if .ID}}<p>Transaction: <code>{{.ID}}</code></p>{{end}}{{if .KYCStatus}}<p>KYC status: <strong>{{.KYCStatus}}</strong></p>{{end}}{{if .ShowForm}}<form method="post"><input type="hidden" name="_csrf" value="{{.CSRF}}"><label>{{if .NeedsReference}}Sandbox payout reference <input name="destination_token" required>{{else}}Continue{{end}}</label><button type="submit">Continue</button></form>{{end}}</main></body></html>`
+	const page = `<!doctype html><html><head><meta charset="utf-8"><title>KailoPay sandbox transfer</title></head><body><main><h1>KailoPay sandbox transfer</h1><p>{{.Message}}</p><p>Stellar testnet only. No real IDR moves. Off-ramp destinations are synthetic sandbox references.</p>{{if .ID}}<p>Transaction: <code>{{.ID}}</code></p>{{end}}{{if .KYCStatus}}<p>KYC status: <strong>{{.KYCStatus}}</strong></p>{{end}}{{if .ShowForm}}<form method="post"><input type="hidden" name="_csrf" value="{{.CSRF}}">{{if .NeedsAmount}}<label>Amount in IDR minor units <input name="amount_minor" inputmode="numeric" required></label>{{end}}<label>{{if .NeedsReference}}Sandbox payout reference <input name="destination_token" required>{{else}}Continue{{end}}</label><button type="submit">Continue</button></form>{{end}}</main></body></html>`
 	parsed, err := template.New("sep24-interactive").Parse(page)
 	if err != nil {
 		h.logger.ErrorContext(c.Request.Context(), "rendering SEP-24 interactive page", slog.Any("error", err))

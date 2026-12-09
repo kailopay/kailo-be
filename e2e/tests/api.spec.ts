@@ -50,3 +50,57 @@ test.describe('API money-path guardrails (real HTTP + DB assertions)', () => {
     await ctx.dispose();
   });
 });
+
+test.describe('SEP-24 and SEP-38 protocol contract (real HTTP)', () => {
+  test('/sep24/info advertises KXLM asset units and standard fee fields', async () => {
+    const ctx = await playwrightRequest.newContext({ baseURL });
+    const res = await ctx.get('/sep24/info');
+    expect(res.status()).toBe(200);
+    const info = await res.json();
+    expect(info.deposit.KXLM.min_amount).toBe('0.1');
+    expect(info.deposit.KXLM.max_amount).toBe('1000');
+    expect(info.deposit.KXLM.fee_fixed).toBe(0);
+    expect(info.deposit.KXLM.fee_percent).toBe(0);
+    expect(info.deposit.KXLM.fee).toBeUndefined();
+    expect(info.withdraw.KXLM.min_amount).toBe('0.1');
+    expect(info.withdraw.KXLM.max_amount).toBe('1000');
+    await ctx.dispose();
+  });
+
+  test('unauthenticated interactive deposit is rejected and writes no session', async () => {
+    const before = await query<{ count: string }>('SELECT COUNT(*)::text AS count FROM sep24_interactive_sessions');
+    const ctx = await playwrightRequest.newContext({ baseURL });
+    const res = await ctx.post('/sep24/transactions/deposit/interactive', {
+      form: { asset_code: 'KXLM', amount: '1' },
+    });
+    expect(res.status()).toBe(401);
+    const after = await query<{ count: string }>('SELECT COUNT(*)::text AS count FROM sep24_interactive_sessions');
+    expect(after.rows[0].count).toBe(before.rows[0].count);
+    await ctx.dispose();
+  });
+
+  test('federation resolves only documented demo names and is CORS-readable', async () => {
+    const ctx = await playwrightRequest.newContext({ baseURL });
+    const ok = await ctx.get('/federation?q=alice*kailopay');
+    expect(ok.status()).toBe(200);
+    expect(ok.headers()['access-control-allow-origin']).toBe('*');
+    const body = await ok.json();
+    expect(body.memo).toBe('fed-alice');
+    expect(body.memo_type).toBe('text');
+    const bad = await ctx.get('/federation?q=alice*evil.example');
+    expect(bad.status()).toBe(404);
+    await ctx.dispose();
+  });
+
+  test('/sep38/info lists IDR delivery methods', async () => {
+    const ctx = await playwrightRequest.newContext({ baseURL });
+    const res = await ctx.get('/sep38/info');
+    expect(res.status()).toBe(200);
+    const info = await res.json();
+    const idr = info.assets.find((asset: { asset: string }) => asset.asset === 'iso4217:IDR');
+    expect(idr).toBeTruthy();
+    expect(idr.sell_delivery_methods.map((m: { name: string }) => m.name)).toContain('xendit');
+    expect(idr.buy_delivery_methods.map((m: { name: string }) => m.name)).toContain('sandbox_bank_transfer');
+    await ctx.dispose();
+  });
+});

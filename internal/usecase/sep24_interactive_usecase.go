@@ -54,6 +54,10 @@ type Sep24InteractiveRequest struct {
 // withdrawals; it is not parsed as a bank account by this service.
 type Sep24InteractiveCompletion struct {
 	DestinationToken string
+	// AmountMinor is only consulted when initiation deferred the amount to the
+	// interactive page, which is the standard SEP-24 "anchor collects it" path.
+	AmountMinor entity.IDR
+	AssetAmount string
 }
 
 type Sep24InteractiveView struct {
@@ -66,6 +70,7 @@ type Sep24InteractiveView struct {
 	OrderID       string
 	KYCStatus     string
 	KYCRequired   bool
+	AmountMinor   entity.IDR
 	ExpiresAt     time.Time
 	Transaction   *Sep24TransactionView
 }
@@ -369,6 +374,12 @@ func (s *Sep24InteractiveUsecase) Complete(ctx context.Context, transactionID st
 	if err != nil {
 		return Sep24TransactionView{}, ErrSEP24InteractiveConflict
 	}
+	if request.AmountMinor <= 0 && request.QuoteID == "" && input.AmountMinor > 0 {
+		request.AmountMinor = input.AmountMinor
+	}
+	if strings.TrimSpace(request.AssetAmount) == "" {
+		request.AssetAmount = strings.TrimSpace(input.AssetAmount)
+	}
 	if strings.TrimSpace(request.IdempotencyKey) == "" {
 		request.IdempotencyKey = session.TransactionID
 	}
@@ -378,6 +389,9 @@ func (s *Sep24InteractiveUsecase) Complete(ctx context.Context, transactionID st
 	var view Sep24TransactionView
 	switch session.Kind {
 	case Sep24KindDeposit:
+		if request.AmountMinor <= 0 {
+			return Sep24TransactionView{}, ErrSEP24InvalidRequest
+		}
 		destination := strings.TrimSpace(request.Account)
 		if destination == "" {
 			destination = session.WalletAccount
@@ -496,6 +510,7 @@ func (s *Sep24InteractiveUsecase) view(session entity.SEP24InteractiveSession, t
 		WalletAccount: session.WalletAccount,
 		KYCStatus:     session.KYCStatus,
 		KYCRequired:   session.KYCStatus != interactiveKYCStatusApproved,
+		AmountMinor:   idrValue(session.FiatAmountMinor),
 		ExpiresAt:     session.ExpiresAt,
 	}
 	if token != "" {
@@ -549,7 +564,9 @@ func normalizeInteractiveRequest(account string, request Sep24InteractiveRequest
 		return Sep24InteractiveRequest{}, ErrSEP24InvalidRequest
 	}
 	if request.Kind == Sep24KindDeposit {
-		if request.AmountMinor <= 0 && request.QuoteID == "" {
+		// A missing amount is legal: SEP-24 lets the anchor collect it in the
+		// interactive page. Reject only malformed supplied values.
+		if request.AssetAmount != "" && !validAssetAmount(request.AssetAmount) {
 			return Sep24InteractiveRequest{}, ErrSEP24InvalidRequest
 		}
 		if request.Account == "" {
@@ -558,6 +575,10 @@ func normalizeInteractiveRequest(account string, request Sep24InteractiveRequest
 			return Sep24InteractiveRequest{}, ErrSEP24InvalidRequest
 		}
 	} else if request.AssetAmount == "" && request.QuoteID == "" {
+		// Withdrawals always need the amount the wallet will send; it cannot be
+		// deferred because the deposit address depends on it.
+		return Sep24InteractiveRequest{}, ErrSEP24InvalidRequest
+	} else if !validAssetAmount(request.AssetAmount) {
 		return Sep24InteractiveRequest{}, ErrSEP24InvalidRequest
 	}
 	return request, nil
@@ -618,6 +639,25 @@ func mapInteractiveRepositoryError(err error) error {
 	}
 }
 
+// validAssetAmount accepts a positive decimal with at most seven places, the
+// Stellar precision limit.
+func validAssetAmount(value string) bool {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return false
+	}
+	dot := strings.IndexByte(value, '.')
+	if dot >= 0 {
+		if len(value)-dot-1 == 0 || len(value)-dot-1 > 7 {
+			return false
+		}
+	} else if dot == -1 && len(value) == 0 {
+		return false
+	}
+	parsed, err := strconv.ParseFloat(value, 64)
+	return err == nil && parsed > 0
+}
+
 func validClassicAccount(account string) bool {
 	if len(account) < 2 || !strings.HasPrefix(account, "G") {
 		return false
@@ -628,6 +668,13 @@ func validClassicAccount(account string) bool {
 		}
 	}
 	return true
+}
+
+func idrValue(value *int64) entity.IDR {
+	if value == nil || *value <= 0 {
+		return 0
+	}
+	return entity.IDR(*value)
 }
 
 func optionalString(value string) *string {

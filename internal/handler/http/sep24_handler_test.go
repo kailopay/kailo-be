@@ -126,14 +126,14 @@ func TestSEP24InfoUsesExplicitAmountUnits(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decoding response: %v", err)
 	}
-	if payload.Deposit["KXLM"]["min_amount"] != "10000" || payload.Deposit["KXLM"]["max_amount"] != "10000000" ||
+	if payload.Deposit["KXLM"]["min_amount"] != "0.1" || payload.Deposit["KXLM"]["max_amount"] != "1000" ||
 		payload.Deposit["KXLM"]["enabled"] != true {
 		t.Fatalf("deposit info = %#v", payload.Deposit["KXLM"])
 	}
 	if _, legacy := payload.Deposit["KXLM"]["amount_unit"]; legacy {
 		t.Fatalf("deposit info must not expose non-standard amount_unit: %#v", payload.Deposit["KXLM"])
 	}
-	if payload.Withdraw["KXLM"]["min_amount"] != "1" || payload.Withdraw["KXLM"]["max_amount"] != "100000" {
+	if payload.Withdraw["KXLM"]["min_amount"] != "0.1" || payload.Withdraw["KXLM"]["max_amount"] != "1000" {
 		t.Fatalf("withdraw info = %#v", payload.Withdraw["KXLM"])
 	}
 }
@@ -396,5 +396,36 @@ func TestSEP24InteractivePOSTRequiresCookieCSRFAndOrigin(t *testing.T) {
 	}
 	if fake.completeCalls != 0 {
 		t.Fatalf("unauthenticated post completed a transfer: %d", fake.completeCalls)
+	}
+}
+
+func TestSEP24DepositRejectsMismatchedAssetIssuer(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	principal := usecase.Principal{ClientID: "client-1", OwnerUserID: "user-1"}
+	service := &sep24HandlerServiceFake{}
+	handler := NewSep24Handler(service, Sep24Config{
+		TransferServerURL: "https://anchor.example/sep24",
+		AssetIssuer:       "G" + strings.Repeat("B", 55),
+	}, nil)
+	router := gin.New()
+	router.Use(middleware.RequireOrderPrincipal(sep24HandlerAPIAuthenticatorFake{principal: principal}, nil, middleware.DefaultSessionCookieName, nil))
+	router.POST("/transactions/deposit/interactive", handler.Deposit)
+
+	form := url.Values{
+		"asset_code":   {"KXLM"},
+		"amount_minor": {"100000"},
+		"asset_issuer": {"G" + strings.Repeat("C", 55)},
+	}
+	request := httptest.NewRequest(http.MethodPost, "/transactions/deposit/interactive", strings.NewReader(form.Encode()))
+	request.Header.Set("Authorization", "Bearer pk_test_secret")
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, body = %q", response.Code, response.Body.String())
+	}
+	if service.depositCommand.Principal.OwnerUserID != "" {
+		t.Fatal("mismatched issuer reached order creation")
 	}
 }
