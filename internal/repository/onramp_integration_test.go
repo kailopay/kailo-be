@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -206,8 +207,8 @@ func TestFindReplayReturnsConflictForDifferentBody(t *testing.T) {
 		t.Fatalf("FindReplay() = %v, %v; want ErrIdempotencyConflict, false", found, err)
 	}
 	_, found, err = store.onramp.FindReplay(ctx, record.Principal, record.IdempotencyKeyHash, record.RequestHash)
-	if err != nil || !found {
-		t.Fatalf("FindReplay() = %v, %v; want replay, nil", found, err)
+	if !errors.Is(err, usecase.ErrIdempotencyInFlight) || !found {
+		t.Fatalf("FindReplay() = %v, %v; want in-flight replay conflict", found, err)
 	}
 }
 
@@ -278,8 +279,8 @@ func TestConsumerOrderOwnershipScopesHistoryAndReplayByUser(t *testing.T) {
 		t.Fatalf("List(retail B) = %d/%v, want empty", len(orders), err)
 	}
 
-	if _, found, err := store.onramp.FindReplay(ctx, retailARenewed, recordA.IdempotencyKeyHash, recordA.RequestHash); err != nil || !found {
-		t.Fatalf("FindReplay(retail A renewed session) = %v/%v, want found", found, err)
+	if _, found, err := store.onramp.FindReplay(ctx, retailARenewed, recordA.IdempotencyKeyHash, recordA.RequestHash); !errors.Is(err, usecase.ErrIdempotencyInFlight) || !found {
+		t.Fatalf("FindReplay(retail A renewed session) = %v/%v, want in-flight replay", found, err)
 	}
 	if _, found, err := store.onramp.FindReplay(ctx, retailB, recordA.IdempotencyKeyHash, recordA.RequestHash); err != nil || found {
 		t.Fatalf("FindReplay(retail B) = %v/%v, want not found", found, err)

@@ -145,6 +145,8 @@ func errorMapping(err error) (string, int) {
 		return "INSUFFICIENT_LIQUIDITY", http.StatusConflict
 	case errors.Is(err, usecase.ErrIdempotencyConflict):
 		return "IDEMPOTENCY_KEY_REUSED", http.StatusConflict
+	case errors.Is(err, usecase.ErrIdempotencyInFlight):
+		return "IDEMPOTENCY_IN_PROGRESS", http.StatusConflict
 	case errors.Is(err, usecase.ErrOrderNotFound):
 		return "ORDER_NOT_FOUND", http.StatusNotFound
 	case errors.Is(err, usecase.ErrCheckoutUnknown):
@@ -170,6 +172,8 @@ func publicErrorMessage(code string) string {
 		return "Insufficient treasury liquidity is available for this order."
 	case "IDEMPOTENCY_KEY_REUSED":
 		return "This idempotency key was already used with a different request."
+	case "IDEMPOTENCY_IN_PROGRESS":
+		return "This idempotent request is already being processed."
 	case "ORDER_NOT_FOUND":
 		return "The order does not exist or is not visible to this authenticated owner."
 	case "CHECKOUT_PENDING_RECONCILIATION":

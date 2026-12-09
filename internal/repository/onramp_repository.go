@@ -52,11 +52,17 @@ func (r *OnrampRepository) FindReplay(ctx context.Context, principal usecase.Ord
 		return usecase.OrderView{}, false, usecase.ErrIdempotencyConflict
 	}
 	if record.CreatedResourceID == nil {
+		if record.State == "processing" {
+			return usecase.OrderView{}, true, usecase.ErrIdempotencyInFlight
+		}
 		return usecase.OrderView{}, false, fmt.Errorf("idempotency record has no order: %w", usecase.ErrCheckoutUnknown)
 	}
 	view, err := r.Get(ctx, principal, *record.CreatedResourceID)
 	if err != nil {
 		return usecase.OrderView{}, false, err
+	}
+	if record.State == "processing" && view.Checkout == nil && view.Status == entity.OrderStatusCreated {
+		return view, true, usecase.ErrIdempotencyInFlight
 	}
 	return view, true, nil
 }
@@ -144,8 +150,12 @@ func (r *OnrampRepository) AttachCheckout(ctx context.Context, orderID string, c
 		if err != nil {
 			return err
 		}
-		metadata, _ := json.Marshal(map[string]string{"presentation_type": checkout.PresentationType, "presentation_value": checkout.PresentationValue,
-			"payment_link_url": checkout.PaymentLinkURL})
+		meta := map[string]string{"presentation_type": checkout.PresentationType, "presentation_value": checkout.PresentationValue,
+			"payment_link_url": checkout.PaymentLinkURL}
+		if strings.TrimSpace(checkout.ChannelCode) != "" {
+			meta["provider_channel_code"] = checkout.ChannelCode
+		}
+		metadata, _ := json.Marshal(meta)
 		presentation := checkout.PresentationValue
 		var paymentRequestID *string
 		if checkout.PaymentRequestID != "" {
@@ -241,6 +251,14 @@ func (r *OnrampRepository) ExpectedPayment(ctx context.Context, providerID strin
 	if checkout.Method == string(usecase.PaymentMethodXendit) {
 		channel = ""
 	}
+	if len(checkout.Metadata) > 0 {
+		var meta map[string]string
+		if err := json.Unmarshal(checkout.Metadata, &meta); err == nil {
+			if v := strings.TrimSpace(meta["provider_channel_code"]); v != "" {
+				channel = v
+			}
+		}
+	}
 	return usecase.ExpectedPayment{OrderID: order.ID, ProviderID: providerID, Amount: entity.IDR(checkout.AmountMinor),
 		Currency: checkout.Currency, Channel: channel, AssetAmount: entity.Stroops(order.AssetAmountStroops)}, nil
 }
@@ -252,6 +270,13 @@ func (r *OnrampRepository) ConfirmPaymentAndEnqueue(ctx context.Context, confirm
 			return fmt.Errorf("locking paid order: %w", err)
 		}
 		if order.Status == string(entity.OrderStatusStellarProcessing) || order.Status == string(entity.OrderStatusCompleted) {
+			return nil
+		}
+		if order.Status == string(entity.OrderStatusExpired) || order.Status == string(entity.OrderStatusPaymentFailed) {
+			// Late/expired payment: record for reconciliation and ack without retry storm.
+			now := time.Now().UTC()
+			_ = tx.Model(&entity.GatewayEvent{}).Where("provider = ? AND provider_event_id = ?", "xendit", confirmation.EventID).
+				Updates(map[string]any{"order_reference": order.ID, "matching_result": "late_payment_expired", "processing_status": "processed", "processed_at": now}).Error
 			return nil
 		}
 		if order.Status != string(entity.OrderStatusPaymentPending) {
@@ -301,7 +326,8 @@ func (r *OnrampRepository) CompleteCallback(ctx context.Context, eventID, result
 	if result != "processed" {
 		status = "rejected"
 	}
-	return r.db.WithContext(ctx).Model(&entity.GatewayEvent{}).Where("provider = ? AND provider_event_id = ?", "xendit", eventID).
+	return r.db.WithContext(ctx).Model(&entity.GatewayEvent{}).
+		Where("provider = ? AND provider_event_id = ? AND processed_at IS NULL", "xendit", eventID).
 		Updates(map[string]any{"matching_result": result, "processing_status": status, "processed_at": now}).Error
 }
 
@@ -416,7 +442,11 @@ func (r *OnrampRepository) releaseFailedOrder(ctx context.Context, orderID strin
 		}).Error; err != nil {
 			return fmt.Errorf("failing order: %w", err)
 		}
-		return appendOrderEvent(tx, order.ID, order.Version+1, "checkout.failed", order.Status, string(status), now)
+		if err := appendOrderEvent(tx, order.ID, order.Version+1, "checkout.failed", order.Status, string(status), now); err != nil {
+			return err
+		}
+		return tx.Model(&entity.IdempotencyRecord{}).Where("created_resource_id = ? AND operation = ?", order.ID, onrampCreateOperation).
+			Updates(map[string]any{"state": "failed", "updated_at": now}).Error
 	})
 }
 

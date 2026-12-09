@@ -26,6 +26,7 @@ var (
 	ErrAmountOutOfRange      = errors.New("fiat amount is outside the supported range")
 	ErrInsufficientLiquidity = errors.New("insufficient treasury liquidity")
 	ErrIdempotencyConflict   = errors.New("idempotency key was reused with a different request")
+	ErrIdempotencyInFlight   = errors.New("idempotent request is already in progress")
 	ErrOrderNotFound         = errors.New("order not found")
 	ErrCheckoutUnknown       = errors.New("checkout outcome is unknown")
 )
@@ -129,6 +130,7 @@ type Checkout struct {
 	ProviderID        string
 	PaymentRequestID  string
 	Method            entity.PaymentMethod
+	ChannelCode       string
 	Status            string
 	PresentationType  string
 	PresentationValue string
@@ -255,7 +257,7 @@ func (s *OnrampUsecase) Create(ctx context.Context, command Command) (OrderView,
 	if err := s.dependencies.Repository.ReserveAndCreate(ctx, record, observedBalance); err != nil {
 		if replayed, found, replayErr := s.dependencies.Repository.FindReplay(ctx, command.Principal, idempotencyHash, requestHash); replayErr == nil && found {
 			return replayed, true, replayError(replayed)
-		} else if replayErr != nil && errors.Is(replayErr, ErrIdempotencyConflict) {
+		} else if replayErr != nil && (errors.Is(replayErr, ErrIdempotencyConflict) || errors.Is(replayErr, ErrIdempotencyInFlight) || errors.Is(replayErr, ErrCheckoutUnknown)) {
 			return OrderView{}, false, replayErr
 		}
 		return OrderView{}, false, fmt.Errorf("reserving treasury inventory: %w", err)
@@ -272,11 +274,18 @@ func (s *OnrampUsecase) Create(ctx context.Context, command Command) (OrderView,
 		_ = s.dependencies.Repository.FailCheckout(ctx, orderID, "provider rejected checkout")
 		return OrderView{}, false, fmt.Errorf("creating payment checkout: %w", err)
 	}
-	view, err := s.dependencies.Repository.AttachCheckout(ctx, orderID, checkout)
-	if err != nil {
-		return OrderView{}, false, fmt.Errorf("attaching payment checkout: %w", err)
+	var view OrderView
+	for attempt := 0; attempt < 3; attempt++ {
+		view, err = s.dependencies.Repository.AttachCheckout(ctx, orderID, checkout)
+		if err == nil {
+			return view, false, nil
+		}
+		if ctx.Err() != nil {
+			break
+		}
 	}
-	return view, false, nil
+	_ = s.dependencies.Repository.MarkCheckoutUnknown(ctx, orderID, "checkout attachment failed after provider create")
+	return OrderView{}, false, &CheckoutUnknownError{OrderID: orderID}
 }
 
 func (s *OnrampUsecase) Get(ctx context.Context, principal OrderPrincipal, orderID string) (OrderView, error) {

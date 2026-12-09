@@ -324,7 +324,7 @@ func (r *SettlementRepository) ReleaseExpiredReservations(ctx context.Context, n
 		var reservations []entity.TreasuryReservation
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).
 			Joins("JOIN orders ON orders.id = treasury_reservations.order_id").
-			Where("treasury_reservations.status = ? AND treasury_reservations.expires_at < ? AND orders.status = ?", "reserved", now, string(entity.OrderStatusPaymentPending)).
+			Where("treasury_reservations.status = ? AND treasury_reservations.expires_at < ? AND orders.status IN ? AND (orders.failure_code IS NULL OR orders.failure_code <> ?)", "reserved", now, []string{string(entity.OrderStatusPaymentPending), string(entity.OrderStatusCreated)}, "checkout_unknown").
 			Order("treasury_reservations.expires_at").Limit(limit).Find(&reservations).Error; err != nil {
 			return fmt.Errorf("finding expired treasury reservations: %w", err)
 		}
@@ -333,7 +333,10 @@ func (r *SettlementRepository) ReleaseExpiredReservations(ctx context.Context, n
 			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", reservation.OrderID).First(&order).Error; err != nil {
 				return fmt.Errorf("locking expired order: %w", err)
 			}
-			if order.Status != string(entity.OrderStatusPaymentPending) {
+			if order.Status != string(entity.OrderStatusPaymentPending) && order.Status != string(entity.OrderStatusCreated) {
+				continue
+			}
+			if order.FailureCode != nil && *order.FailureCode == "checkout_unknown" {
 				continue
 			}
 			if err := tx.Model(&entity.TreasuryReservation{}).Where("id = ?", reservation.ID).
