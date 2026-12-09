@@ -80,8 +80,8 @@ type DepositWatcherPage interface {
 
 func (s DepositScanner) ScanDeposits(ctx context.Context, depositAccount string, now time.Time) (int, error) {
 	var (
-		payments []ObservedPayment
-		err      error
+		payments   []ObservedPayment
+		err        error
 		nextCursor string
 	)
 	cursor := ""

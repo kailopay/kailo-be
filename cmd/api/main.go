@@ -104,6 +104,24 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("decoding auth transaction key: %w", err)
 	}
+	var previousEncryptionKey []byte
+	if cfg.Auth.PreviousTransactionKey != "" {
+		previousEncryptionKey, err = base64.StdEncoding.DecodeString(cfg.Auth.PreviousTransactionKey)
+		if err != nil {
+			return fmt.Errorf("decoding previous auth transaction key: %w", err)
+		}
+	}
+	emailEncryptionKey, err := base64.StdEncoding.DecodeString(cfg.Auth.EmailEncryptionKey)
+	if err != nil {
+		return fmt.Errorf("decoding auth email key: %w", err)
+	}
+	var previousEmailEncryptionKey []byte
+	if cfg.Auth.PreviousEmailKey != "" {
+		previousEmailEncryptionKey, err = base64.StdEncoding.DecodeString(cfg.Auth.PreviousEmailKey)
+		if err != nil {
+			return fmt.Errorf("decoding previous auth email key: %w", err)
+		}
+	}
 	sessionHMACKey, err := base64.StdEncoding.DecodeString(cfg.Auth.SessionHMACKey)
 	if err != nil {
 		return fmt.Errorf("decoding auth session key: %w", err)
@@ -118,13 +136,17 @@ func run(ctx context.Context) error {
 		authProvider = googleClient
 	}
 	authRepository := repository.NewAuthRepository(db, cfg.Auth.SessionIdleLifetime)
+	apiKeyPepper := usecase.DeriveSubkey([]byte(cfg.Week1.APIKeyPepper), usecase.SubkeyAPIKeyPepper)
 	authService, err := usecase.NewAuthUsecase(usecase.AuthDependencies{
 		Provider:   authProvider,
 		Repository: authRepository,
 		Avatars:    avatarStore,
 	}, nil, usecase.AuthConfig{
-		TransactionEncryptionKey: encryptionKey,
-		SessionHMACKey:           sessionHMACKey,
+		TransactionEncryptionKey: usecase.DeriveSubkey(encryptionKey, usecase.SubkeyOAuthTransaction),
+		PreviousTransactionKey:   usecase.DeriveSubkey(previousEncryptionKey, usecase.SubkeyOAuthTransaction),
+		EmailEncryptionKey:       usecase.DeriveSubkey(emailEncryptionKey, usecase.SubkeyEmailPayload),
+		PreviousEmailKey:         usecase.DeriveSubkey(previousEmailEncryptionKey, usecase.SubkeyEmailPayload),
+		SessionHMACKey:           usecase.DeriveSubkey(sessionHMACKey, usecase.SubkeySessionToken),
 		SessionAbsoluteLifetime:  cfg.Auth.SessionAbsoluteLifetime,
 		SessionIdleLifetime:      cfg.Auth.SessionIdleLifetime,
 		TransactionLifetime:      cfg.Auth.TransactionLifetime,
@@ -167,7 +189,7 @@ func run(ctx context.Context) error {
 		Repository: apiKeyRepository,
 		KYC:        kycService,
 	}, usecase.APIKeyConfig{
-		Pepper: []byte(cfg.Week1.APIKeyPepper),
+		Pepper: apiKeyPepper,
 		Random: rand.Reader,
 		NewID:  platform.NewID,
 		Now:    time.Now,
@@ -352,7 +374,7 @@ func run(ctx context.Context) error {
 	}
 	sep24Handler.ConfigureInteractive(sep24InteractiveService, authService, sep10Service, cfg.Auth.CookieName)
 	webhookRepository := repository.NewWebhookRepository(db)
-	webhookSecretBox, err := usecase.NewWebhookSecretBox([]byte(cfg.Week1.APIKeyPepper))
+	webhookSecretBox, err := usecase.NewWebhookSecretBox(usecase.DeriveSubkey([]byte(cfg.Week1.APIKeyPepper), usecase.SubkeyWebhookSecret))
 	if err != nil {
 		return fmt.Errorf("creating webhook secret protector: %w", err)
 	}

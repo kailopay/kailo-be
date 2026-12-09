@@ -74,8 +74,13 @@ func (f *depositScanSourceFake) FindPendingDepositByMemo(_ context.Context, _ st
 	return OrderView{}, false, nil
 }
 
-func (f *depositScanSourceFake) GetDepositScanCursor(context.Context, string) (string, error) { return f.cursor, nil }
-func (f *depositScanSourceFake) SaveDepositScanCursor(_ context.Context, _ string, cursor string) error { f.cursor = cursor; return nil }
+func (f *depositScanSourceFake) GetDepositScanCursor(context.Context, string) (string, error) {
+	return f.cursor, nil
+}
+func (f *depositScanSourceFake) SaveDepositScanCursor(_ context.Context, _ string, cursor string) error {
+	f.cursor = cursor
+	return nil
+}
 
 type depositPaymentsFake struct {
 	payments []ObservedPayment

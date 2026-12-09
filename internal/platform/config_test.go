@@ -15,6 +15,7 @@ func validAuthConfig() AuthConfig {
 		EmailLinkBaseURL:         "https://app.example.com/",
 		SuccessRedirectURL:       "https://app.example.com/",
 		TransactionEncryptionKey: key,
+		EmailEncryptionKey:       key,
 		SessionHMACKey:           key,
 		SessionAbsoluteLifetime:  8 * time.Hour,
 		SessionIdleLifetime:      30 * time.Minute,
@@ -57,6 +58,7 @@ func setValidAuthEnv(t *testing.T) {
 	t.Setenv("AUTH_EMAIL_LINK_BASE_URL", "https://app.example.com/")
 	t.Setenv("AUTH_COOKIE_DOMAIN", ".example.com")
 	t.Setenv("AUTH_TRANSACTION_ENCRYPTION_KEY", key)
+	t.Setenv("AUTH_EMAIL_ENCRYPTION_KEY", key)
 	t.Setenv("AUTH_SESSION_HMAC_KEY", key)
 	t.Setenv("ANCHOR_BASE_URL", "https://api.example.com")
 	t.Setenv("AUTH_COOKIE_SECURE", "true")
@@ -521,6 +523,7 @@ func TestLoadReadsAuthEnvironmentOverrides(t *testing.T) {
 	t.Setenv("DATABASE_DSN", "host=test-db user=tester password=secret dbname=test port=5432")
 	t.Setenv("AUTH_SUCCESS_REDIRECT_URL", "http://localhost:3000/")
 	t.Setenv("AUTH_TRANSACTION_ENCRYPTION_KEY", key)
+	t.Setenv("AUTH_EMAIL_ENCRYPTION_KEY", key)
 	t.Setenv("AUTH_SESSION_HMAC_KEY", key)
 	t.Setenv("AUTH_COOKIE_SECURE", "false")
 	t.Setenv("MINIO_ENDPOINT", "localhost:9000")

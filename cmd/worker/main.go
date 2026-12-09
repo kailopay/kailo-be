@@ -55,9 +55,16 @@ func run(ctx context.Context) error {
 			logger.Error("closing worker database failed", slog.Any("error", err))
 		}
 	}()
-	emailEncryptionKey, err := base64.StdEncoding.DecodeString(cfg.Auth.TransactionEncryptionKey)
+	emailRootKey, err := base64.StdEncoding.DecodeString(cfg.Auth.EmailEncryptionKey)
 	if err != nil {
 		return fmt.Errorf("decoding email encryption key: %w", err)
+	}
+	var previousEmailRootKey []byte
+	if cfg.Auth.PreviousEmailKey != "" {
+		previousEmailRootKey, err = base64.StdEncoding.DecodeString(cfg.Auth.PreviousEmailKey)
+		if err != nil {
+			return fmt.Errorf("decoding previous email encryption key: %w", err)
+		}
 	}
 	emailSender, err := mail.NewSender(mail.SenderConfig{
 		Provider: cfg.Email.Provider,
@@ -73,11 +80,12 @@ func run(ctx context.Context) error {
 	}
 	emailStore := repository.NewEmailRepository(db, cfg.Week1.Worker.MaxAttempts)
 	emailService, err := usecase.NewEmailDeliveryUsecase(emailStore, emailSender, usecase.EmailDeliveryConfig{
-		EncryptionKey: emailEncryptionKey,
-		LeaseDuration: cfg.Week1.Worker.LeaseDuration,
-		RetryDelay:    cfg.Week1.Worker.RetryDelay,
-		MaxAttempts:   cfg.Week1.Worker.MaxAttempts,
-		Now:           time.Now,
+		EncryptionKey:         usecase.DeriveSubkey(emailRootKey, usecase.SubkeyEmailPayload),
+		PreviousEncryptionKey: usecase.DeriveSubkey(previousEmailRootKey, usecase.SubkeyEmailPayload),
+		LeaseDuration:         cfg.Week1.Worker.LeaseDuration,
+		RetryDelay:            cfg.Week1.Worker.RetryDelay,
+		MaxAttempts:           cfg.Week1.Worker.MaxAttempts,
+		Now:                   time.Now,
 	})
 	if err != nil {
 		return fmt.Errorf("creating email delivery service: %w", err)
@@ -128,7 +136,7 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("creating sandbox payout worker: %w", err)
 	}
-	webhookSecretBox, err := usecase.NewWebhookSecretBox([]byte(cfg.Week1.APIKeyPepper))
+	webhookSecretBox, err := usecase.NewWebhookSecretBox(usecase.DeriveSubkey([]byte(cfg.Week1.APIKeyPepper), usecase.SubkeyWebhookSecret))
 	if err != nil {
 		return fmt.Errorf("creating webhook secret protector: %w", err)
 	}

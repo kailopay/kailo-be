@@ -20,7 +20,7 @@ import (
 
 const (
 	sep10MediumThreshold txnbuild.Threshold = 2
-	sep10ResponseLimit                     = 1 << 20
+	sep10ResponseLimit                      = 1 << 20
 )
 
 type SEP10SignerConfig struct {

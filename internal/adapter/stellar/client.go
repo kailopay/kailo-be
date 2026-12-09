@@ -607,9 +607,9 @@ func (c *Client) RecentPaymentsAfter(ctx context.Context, accountID, cursor stri
 				AssetIssuer     string `json:"asset_issuer"`
 				Amount          string `json:"amount"`
 				Transaction     struct {
-					Memo      string `json:"memo"`
+					Memo       string `json:"memo"`
 					Successful bool   `json:"successful"`
-					CreatedAt string `json:"created_at"`
+					CreatedAt  string `json:"created_at"`
 				} `json:"transaction"`
 			} `json:"records"`
 		} `json:"_embedded"`

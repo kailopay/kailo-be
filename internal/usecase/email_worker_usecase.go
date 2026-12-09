@@ -22,11 +22,12 @@ type encryptedEmailDeliveryPayload struct {
 }
 
 type EmailDeliveryConfig struct {
-	EncryptionKey []byte
-	LeaseDuration time.Duration
-	RetryDelay    time.Duration
-	MaxAttempts   int
-	Now           func() time.Time
+	EncryptionKey         []byte
+	PreviousEncryptionKey []byte
+	LeaseDuration         time.Duration
+	RetryDelay            time.Duration
+	MaxAttempts           int
+	Now                   func() time.Time
 }
 
 type EmailDeliveryUsecase struct {
@@ -37,6 +38,7 @@ type EmailDeliveryUsecase struct {
 
 func NewEmailDeliveryUsecase(repository EmailOutboxRepository, sender EmailSender, config EmailDeliveryConfig) (*EmailDeliveryUsecase, error) {
 	if repository == nil || sender == nil || len(config.EncryptionKey) != 32 ||
+		(len(config.PreviousEncryptionKey) != 0 && len(config.PreviousEncryptionKey) != 32) ||
 		config.LeaseDuration <= 0 || config.RetryDelay <= 0 || config.MaxAttempts <= 0 || config.Now == nil {
 		return nil, errors.New("valid email delivery dependencies and configuration are required")
 	}
@@ -53,7 +55,7 @@ func (s *EmailDeliveryUsecase) RunOnce(ctx context.Context, workerID string) (bo
 		return false, fmt.Errorf("leasing email: %w", err)
 	}
 
-	payload, err := decryptEmailDeliveryPayload(s.config.EncryptionKey, job.Payload)
+	payload, err := decryptEmailDeliveryPayloadWithPrevious(s.config.EncryptionKey, s.config.PreviousEncryptionKey, job.Payload)
 	if err != nil {
 		failErr := s.repository.FailEmail(ctx, job.ID, now, "invalid email delivery payload")
 		if failErr != nil {
@@ -95,7 +97,7 @@ func (s *EmailDeliveryUsecase) RunOnce(ctx context.Context, workerID string) (bo
 }
 
 func (s *AuthUsecase) newEmailDelivery(topic, aggregateID, recipient, link string, now time.Time) (EmailDeliveryRecord, error) {
-	payload, err := encryptEmailDeliveryPayload(s.config.TransactionEncryptionKey, emailDeliveryPayload{
+	payload, err := encryptEmailDeliveryPayload(s.config.EmailEncryptionKey, emailDeliveryPayload{
 		Recipient: recipient,
 		Link:      link,
 	})
@@ -115,6 +117,8 @@ func (s *AuthUsecase) newEmailDelivery(topic, aggregateID, recipient, link strin
 	}, nil
 }
 
+const emailPayloadAAD = "kailopay/email-payload/v1"
+
 func encryptEmailDeliveryPayload(key []byte, payload emailDeliveryPayload) ([]byte, error) {
 	plaintext, err := json.Marshal(payload)
 	if err != nil {
@@ -132,13 +136,20 @@ func encryptEmailDeliveryPayload(key []byte, payload emailDeliveryPayload) ([]by
 	if _, err := cryptorand.Read(nonce); err != nil {
 		return nil, err
 	}
-	ciphertext := gcm.Seal(nil, nonce, plaintext, nil)
+	ciphertext := gcm.Seal(nil, nonce, plaintext, []byte(emailPayloadAAD))
 	return json.Marshal(encryptedEmailDeliveryPayload{
 		Ciphertext: base64.RawStdEncoding.EncodeToString(append(nonce, ciphertext...)),
 	})
 }
 
 func decryptEmailDeliveryPayload(key, payload []byte) (emailDeliveryPayload, error) {
+	return decryptEmailDeliveryPayloadWithPrevious(key, nil, payload)
+}
+
+func decryptEmailDeliveryPayloadWithPrevious(key, previous, payload []byte) (emailDeliveryPayload, error) {
+	if len(key) != 32 {
+		return emailDeliveryPayload{}, errors.New("invalid encrypted email delivery payload")
+	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return emailDeliveryPayload{}, err
@@ -155,7 +166,19 @@ func decryptEmailDeliveryPayload(key, payload []byte) (emailDeliveryPayload, err
 	if err != nil || len(ciphertext) < gcm.NonceSize() {
 		return emailDeliveryPayload{}, errors.New("invalid encrypted email delivery payload")
 	}
-	plaintext, err := gcm.Open(nil, ciphertext[:gcm.NonceSize()], ciphertext[gcm.NonceSize():], nil)
+	plaintext, err := gcm.Open(nil, ciphertext[:gcm.NonceSize()], ciphertext[gcm.NonceSize():], []byte(emailPayloadAAD))
+	if err != nil {
+		plaintext, err = gcm.Open(nil, ciphertext[:gcm.NonceSize()], ciphertext[gcm.NonceSize():], nil)
+	}
+	if err != nil && len(previous) == 32 {
+		var previousGCM cipher.AEAD
+		if previousBlock, previousErr := aes.NewCipher(previous); previousErr == nil {
+			previousGCM, previousErr = cipher.NewGCM(previousBlock)
+		}
+		if previousGCM != nil {
+			plaintext, err = previousGCM.Open(nil, ciphertext[:gcm.NonceSize()], ciphertext[gcm.NonceSize():], []byte(emailPayloadAAD))
+		}
+	}
 	if err != nil {
 		return emailDeliveryPayload{}, errors.New("invalid encrypted email delivery payload")
 	}

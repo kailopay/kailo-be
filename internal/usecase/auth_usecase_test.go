@@ -266,6 +266,7 @@ func testAuthUsecase(t *testing.T) (*AuthUsecase, *fakeProvider, *fakeAuthReposi
 		Avatars:    avatars,
 	}, clock, AuthConfig{
 		TransactionEncryptionKey: key,
+		EmailEncryptionKey:       key,
 		SessionHMACKey:           key,
 		SessionAbsoluteLifetime:  8 * time.Hour,
 		SessionIdleLifetime:      30 * time.Minute,
@@ -387,7 +388,7 @@ func TestAuthUsecaseRegisterCreatesCredentialAndVerificationChallenge(t *testing
 	if record.EmailJob.Topic != EmailVerificationTopic || record.EmailJob.AggregateID != record.UserID || len(record.EmailJob.Payload) == 0 {
 		t.Fatalf("verification job = %+v", record.EmailJob)
 	}
-	payload, err := decryptEmailDeliveryPayload(service.config.TransactionEncryptionKey, record.EmailJob.Payload)
+	payload, err := decryptEmailDeliveryPayload(service.config.EmailEncryptionKey, record.EmailJob.Payload)
 	if err != nil || payload.Recipient != "new@example.com" || !strings.Contains(payload.Link, "/auth/verify-email?token=") {
 		t.Fatalf("verification payload = %+v, err=%v", payload, err)
 	}
@@ -508,7 +509,7 @@ func TestAuthUsecasePasswordResetFlow(t *testing.T) {
 	if len(repository.emailJobs) != 1 || repository.emailJobs[0].Topic != PasswordResetTopic {
 		t.Fatalf("reset jobs = %+v", repository.emailJobs)
 	}
-	payload, err := decryptEmailDeliveryPayload(service.config.TransactionEncryptionKey, repository.emailJobs[0].Payload)
+	payload, err := decryptEmailDeliveryPayload(service.config.EmailEncryptionKey, repository.emailJobs[0].Payload)
 	if err != nil || payload.Recipient != "user@example.com" || !strings.Contains(payload.Link, "/auth/reset-password?token=") {
 		t.Fatalf("reset payload = %+v, err=%v", payload, err)
 	}

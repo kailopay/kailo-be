@@ -211,6 +211,9 @@ type Clock interface {
 
 type AuthConfig struct {
 	TransactionEncryptionKey []byte
+	PreviousTransactionKey   []byte
+	EmailEncryptionKey       []byte
+	PreviousEmailKey         []byte
 	SessionHMACKey           []byte
 	SessionAbsoluteLifetime  time.Duration
 	SessionIdleLifetime      time.Duration
@@ -285,7 +288,10 @@ func NewAuthUsecase(deps AuthDependencies, clock Clock, config AuthConfig) (*Aut
 	if clock == nil {
 		clock = systemClock{}
 	}
-	if len(config.TransactionEncryptionKey) != 32 || len(config.SessionHMACKey) != 32 {
+	if len(config.TransactionEncryptionKey) != 32 || len(config.SessionHMACKey) != 32 ||
+		len(config.EmailEncryptionKey) != 32 ||
+		(len(config.PreviousTransactionKey) != 0 && len(config.PreviousTransactionKey) != 32) ||
+		(len(config.PreviousEmailKey) != 0 && len(config.PreviousEmailKey) != 32) {
 		return nil, errors.New("auth keys must be 32 bytes")
 	}
 	if config.SessionAbsoluteLifetime <= 0 || config.SessionIdleLifetime <= 0 || config.TransactionLifetime <= 0 {
@@ -367,7 +373,7 @@ func (s *AuthUsecase) CompleteGoogleLogin(ctx context.Context, code, state strin
 	if err != nil {
 		return SessionResult{}, err
 	}
-	nonce, verifier, err := decryptCallbackData(s.config.TransactionEncryptionKey, transaction.CodeVerifierCiphertext)
+	nonce, verifier, err := decryptCallbackData(s.config.TransactionEncryptionKey, s.config.PreviousTransactionKey, transaction.CodeVerifierCiphertext)
 	if err != nil || subtle.ConstantTimeCompare(hashValue(s.config.SessionHMACKey, nonce), transaction.NonceHash) != 1 {
 		return SessionResult{}, ErrInvalidTransaction
 	}
@@ -915,6 +921,8 @@ func pkceChallenge(verifier string) string {
 	return base64.RawURLEncoding.EncodeToString(digest[:])
 }
 
+const oauthTransactionAAD = "kailopay/oauth-transaction/v1"
+
 func encryptCallbackData(key []byte, nonce, verifier string) ([]byte, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -929,10 +937,10 @@ func encryptCallbackData(key []byte, nonce, verifier string) ([]byte, error) {
 		return nil, err
 	}
 	plaintext := []byte(nonce + callbackSeparator + verifier)
-	return gcm.Seal(iv, iv, plaintext, nil), nil
+	return gcm.Seal(iv, iv, plaintext, []byte(oauthTransactionAAD)), nil
 }
 
-func decryptCallbackData(key, ciphertext []byte) (string, string, error) {
+func decryptCallbackData(key, previous, ciphertext []byte) (string, string, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return "", "", err
@@ -941,7 +949,17 @@ func decryptCallbackData(key, ciphertext []byte) (string, string, error) {
 	if err != nil || len(ciphertext) < gcm.NonceSize() {
 		return "", "", ErrInvalidTransaction
 	}
-	plaintext, err := gcm.Open(nil, ciphertext[:gcm.NonceSize()], ciphertext[gcm.NonceSize():], nil)
+	plaintext, err := gcm.Open(nil, ciphertext[:gcm.NonceSize()], ciphertext[gcm.NonceSize():], []byte(oauthTransactionAAD))
+	if err != nil {
+		plaintext, err = gcm.Open(nil, ciphertext[:gcm.NonceSize()], ciphertext[gcm.NonceSize():], nil)
+	}
+	if err != nil && len(previous) == 32 {
+		if previousBlock, previousErr := aes.NewCipher(previous); previousErr == nil {
+			if previousGCM, previousErr := cipher.NewGCM(previousBlock); previousErr == nil {
+				plaintext, err = previousGCM.Open(nil, ciphertext[:gcm.NonceSize()], ciphertext[gcm.NonceSize():], []byte(oauthTransactionAAD))
+			}
+		}
+	}
 	if err != nil {
 		return "", "", ErrInvalidTransaction
 	}
