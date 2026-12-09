@@ -38,18 +38,29 @@ func (h *SEP10Handler) Challenge(c *gin.Context) {
 }
 
 func (h *SEP10Handler) Exchange(c *gin.Context) {
-	if !strings.HasPrefix(strings.ToLower(c.GetHeader("Content-Type")), "application/json") {
+	contentType := strings.ToLower(c.GetHeader("Content-Type"))
+	var transaction string
+	switch {
+	case strings.HasPrefix(contentType, "application/json"):
+		var request struct {
+			Transaction string `json:"transaction"`
+		}
+		if err := decodeJSON(c, &request, 1<<20); err != nil {
+			h.writeError(c, "exchanging SEP-10 challenge", usecase.ErrSEP10InvalidChallenge)
+			return
+		}
+		transaction = request.Transaction
+	case strings.HasPrefix(contentType, "application/x-www-form-urlencoded"):
+		transaction = c.PostForm("transaction")
+	default:
 		writeRequestError(c, http.StatusUnsupportedMediaType)
 		return
 	}
-	var request struct {
-		Transaction string `json:"transaction"`
-	}
-	if err := decodeJSON(c, &request, 1<<20); err != nil || strings.TrimSpace(request.Transaction) == "" {
+	if strings.TrimSpace(transaction) == "" {
 		h.writeError(c, "exchanging SEP-10 challenge", usecase.ErrSEP10InvalidChallenge)
 		return
 	}
-	view, err := h.service.Exchange(c.Request.Context(), request.Transaction)
+	view, err := h.service.Exchange(c.Request.Context(), transaction)
 	if err != nil {
 		h.writeError(c, "exchanging SEP-10 challenge", err)
 		return

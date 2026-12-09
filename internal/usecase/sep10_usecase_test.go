@@ -2,6 +2,7 @@ package usecase
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"testing"
 	"time"
@@ -188,5 +189,20 @@ func TestSEP10AuthenticateRejectsExpiredAndWrongAudienceTokens(t *testing.T) {
 	}
 	if _, err := service.Authenticate(context.Background(), otherToken.Token); err == nil {
 		t.Fatal("Authenticate() error = nil for wrong audience")
+	}
+}
+
+func TestSEP10AuthenticateRejectsAlgorithmConfusion(t *testing.T) {
+	now := time.Date(2026, 9, 22, 12, 0, 0, 0, time.UTC)
+	signer := &sep10SignerFake{challengeHash: []byte("challenge-hash"), account: "GACCOUNT"}
+	repository := &sep10ChallengeRepositoryFake{stored: entity.SEP10Challenge{
+		ID: "challenge-id", ChallengeHash: []byte("challenge-hash"), Account: "GACCOUNT", Network: "testnet", ExpiresAt: now.Add(time.Minute), CreatedAt: now,
+	}}
+	service := newSEP10TestService(t, signer, repository, &now, "sep10")
+
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`))
+	payload := base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"https://kailopay.test","sub":"GACCOUNT","aud":"sep10","exp":9999999999,"account":"GACCOUNT","typ":"sep10+jwt"}`))
+	if _, err := service.Authenticate(context.Background(), header+"."+payload+"."); !errors.Is(err, ErrSEP10InvalidToken) {
+		t.Fatalf("Authenticate(alg=none) error = %v, want ErrSEP10InvalidToken", err)
 	}
 }

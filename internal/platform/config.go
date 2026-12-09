@@ -95,6 +95,7 @@ type AnchorConfig struct {
 
 type SEP10Config struct {
 	SigningSecret string
+	TokenSecret   string
 }
 
 type PersonaConfig struct {
@@ -188,6 +189,7 @@ func Load() (Config, error) {
 			BaseURL: strings.TrimRight(strings.TrimSpace(v.GetString("anchor.base_url")), "/"),
 			SEP10: SEP10Config{
 				SigningSecret: strings.TrimSpace(v.GetString("anchor.sep10.signing_secret")),
+				TokenSecret:   strings.TrimSpace(v.GetString("anchor.sep10.token_secret")),
 			},
 			TestAutoApproveKYC: v.GetBool("anchor.test_auto_approve_kyc"),
 		},
@@ -721,6 +723,7 @@ func environmentBindings() map[string]string {
 		"auth.avatar_max_bytes":            "PROFILE_AVATAR_MAX_BYTES",
 		"anchor.base_url":                  "ANCHOR_BASE_URL",
 		"anchor.sep10.signing_secret":      "SEP10_SIGNING_SECRET",
+		"anchor.sep10.token_secret":        "SEP10_TOKEN_SECRET",
 		"anchor.test_auto_approve_kyc":     "SEP24_TEST_AUTO_APPROVE_KYC",
 		"google.client_id":                 "GOOGLE_CLIENT_ID",
 		"google.client_secret":             "GOOGLE_CLIENT_SECRET",

@@ -270,6 +270,10 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("creating SEP-10 signer: %w", err)
 	}
 	sep10Repository := repository.NewSEP10Repository(db)
+	sep10TokenSecret := cfg.Anchor.SEP10.TokenSecret
+	if sep10TokenSecret == "" {
+		sep10TokenSecret = cfg.Anchor.SEP10.SigningSecret
+	}
 	sep10Service, err := usecase.NewSEP10Usecase(usecase.SEP10Dependencies{
 		Challenges: sep10Repository,
 		Signer:     sep10Signer,
@@ -278,9 +282,9 @@ func run(ctx context.Context) error {
 		HomeDomain:    anchorURL.Host,
 		ChallengeTTL:  5 * time.Minute,
 		TokenTTL:      15 * time.Minute,
-		TokenIssuer:   "kailopay",
+		TokenIssuer:   publicBaseURL,
 		TokenAudience: "kailopay-sep10",
-		TokenSecret:   cfg.Anchor.SEP10.SigningSecret,
+		TokenSecret:   sep10TokenSecret,
 		Now:           time.Now,
 		NewID:         platform.NewID,
 	})

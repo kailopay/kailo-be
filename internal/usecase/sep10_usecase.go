@@ -7,9 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"strings"
 	"time"
+
+	"golang.org/x/crypto/hkdf"
 
 	"github.com/febry3/kailopay-be/internal/entity"
 	"github.com/go-jose/go-jose/v4"
@@ -94,11 +97,11 @@ func NewSEP10Usecase(dependencies SEP10Dependencies, config SEP10ServiceConfig) 
 		return nil, errors.New("valid SEP-10 dependencies and configuration are required")
 	}
 	issuer, err := url.Parse(strings.TrimSpace(config.TokenIssuer))
-	if err != nil || issuer.Scheme != "https" || issuer.Host == "" {
+	if err != nil || issuer.Host == "" || (issuer.Scheme != "https" && !(issuer.Scheme == "http" && isLoopbackHost(issuer.Hostname()))) {
 		return nil, errors.New("SEP-10 token issuer must be an https URI")
 	}
 	key := sep10TokenKey(config.TokenSecret)
-	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.HS256, Key: key}, nil)
+	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.HS256, Key: key}, (&jose.SignerOptions{}).WithHeader("kid", sep10TokenKeyID))
 	if err != nil {
 		return nil, fmt.Errorf("creating SEP-10 token signer: %w", err)
 	}
@@ -229,7 +232,24 @@ type sep10TokenClaims struct {
 	TokenType string `json:"typ,omitempty"`
 }
 
+const sep10TokenKeyID = "sep10-hs256-v1"
+
+// sep10TokenKey derives a purpose-scoped 256-bit HMAC key with HKDF so the JWT
+// signing key is independent from the SEP-10 challenge signing seed even when
+// operators configure a single secret.
 func sep10TokenKey(secret string) []byte {
-	sum := sha256.Sum256([]byte("kailopay/sep10/jwt/" + secret))
-	return sum[:]
+	reader := hkdf.New(sha256.New, []byte(secret), []byte("kailopay/sep10/salt/v1"), []byte("kailopay/sep10/jwt/hs256/v1"))
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(reader, key); err != nil {
+		return nil
+	}
+	return key
+}
+
+func isLoopbackHost(host string) bool {
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	}
+	return false
 }
