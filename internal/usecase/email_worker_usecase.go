@@ -18,6 +18,9 @@ type emailDeliveryPayload struct {
 }
 
 type encryptedEmailDeliveryPayload struct {
+	// Version records which key generation sealed the payload so a rotation
+	// can be audited and drained without guessing from decryption failures.
+	Version    int    `json:"version"`
 	Ciphertext string `json:"ciphertext"`
 }
 
@@ -138,6 +141,7 @@ func encryptEmailDeliveryPayload(key []byte, payload emailDeliveryPayload) ([]by
 	}
 	ciphertext := gcm.Seal(nil, nonce, plaintext, []byte(emailPayloadAAD))
 	return json.Marshal(encryptedEmailDeliveryPayload{
+		Version:    1,
 		Ciphertext: base64.RawStdEncoding.EncodeToString(append(nonce, ciphertext...)),
 	})
 }

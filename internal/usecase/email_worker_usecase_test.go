@@ -1,7 +1,9 @@
 package usecase
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -156,5 +158,31 @@ func TestEmailDeliveryUsecaseRejectsInvalidPayload(t *testing.T) {
 	}
 	if repository.failID != "job-id" || !repository.failAt.Equal(now) || sender.verificationEmail != "" {
 		t.Fatalf("invalid payload handling = %+v sender=%+v", repository, sender)
+	}
+}
+
+func TestEmailPayloadPersistsKeyVersionAndBindsAAD(t *testing.T) {
+	key := bytes.Repeat([]byte{0x11}, 32)
+	encoded, err := encryptEmailDeliveryPayload(key, emailDeliveryPayload{Recipient: "user@example.com", Link: "https://app.example/verify"})
+	if err != nil {
+		t.Fatalf("encryptEmailDeliveryPayload() error = %v", err)
+	}
+	var envelope encryptedEmailDeliveryPayload
+	if err := json.Unmarshal(encoded, &envelope); err != nil {
+		t.Fatalf("decoding envelope: %v", err)
+	}
+	if envelope.Version != 1 {
+		t.Fatalf("key version = %d, want 1", envelope.Version)
+	}
+	decoded, err := decryptEmailDeliveryPayload(key, encoded)
+	if err != nil || decoded.Recipient != "user@example.com" {
+		t.Fatalf("decrypt() = %+v, %v", decoded, err)
+	}
+	previous := bytes.Repeat([]byte{0x22}, 32)
+	if _, err := decryptEmailDeliveryPayloadWithPrevious(previous, nil, encoded); err == nil {
+		t.Fatal("payload decrypted with an unrelated key")
+	}
+	if _, err := decryptEmailDeliveryPayloadWithPrevious(previous, key, encoded); err != nil {
+		t.Fatalf("previous-key decrypt error = %v", err)
 	}
 }
