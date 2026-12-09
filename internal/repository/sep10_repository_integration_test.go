@@ -20,6 +20,7 @@ func TestSEP10ChallengeConsumeIsSingleUseUnderConcurrency(t *testing.T) {
 		ID:            "00000000-0000-4000-8000-000000000901",
 		ChallengeHash: []byte("concurrent-challenge"),
 		Account:       "GACCOUNT",
+		ClientDomain:  "wallet.example.com",
 		Network:       "stellar_testnet",
 		HomeDomain:    "anchor.example.com",
 		ExpiresAt:     now.Add(5 * time.Minute),
@@ -27,6 +28,13 @@ func TestSEP10ChallengeConsumeIsSingleUseUnderConcurrency(t *testing.T) {
 	}
 	if err := repository.Create(ctx, challenge); err != nil {
 		t.Fatalf("Create() error = %v", err)
+	}
+	stored, err := repository.FindByHash(ctx, challenge.ChallengeHash)
+	if err != nil {
+		t.Fatalf("FindByHash() error = %v", err)
+	}
+	if stored.ClientDomain != "wallet.example.com" {
+		t.Fatalf("stored client domain = %q", stored.ClientDomain)
 	}
 
 	var wait sync.WaitGroup

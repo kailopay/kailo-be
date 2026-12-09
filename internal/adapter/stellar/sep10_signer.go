@@ -2,6 +2,8 @@ package stellar
 
 import (
 	"context"
+	cryptorand "crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +35,15 @@ type SEP10SignerConfig struct {
 	// authenticated account. When nil, verification falls back to the account
 	// master key, which is only safe for accounts that do not exist yet.
 	AccountLoader SEP10AccountLoader
+	// ClientDomains resolves the SIGNING_KEY for an optional SEP-10
+	// client_domain. When nil, client_domain challenges are rejected.
+	ClientDomains SEP10ClientDomainKeyResolver
+}
+
+// SEP10ClientDomainKeyResolver returns the wallet's SIGNING_KEY from its
+// https://<domain>/.well-known/stellar.toml.
+type SEP10ClientDomainKeyResolver interface {
+	SigningKey(ctx context.Context, domain string) (string, error)
 }
 
 // SEP10AccountLoader reads the signer set and medium threshold for an account.
@@ -86,9 +97,20 @@ func (s *SEP10Signer) ValidateAccount(account string) error {
 	return errors.New("SEP-10 requires a classic or muxed Stellar account")
 }
 
-func (s *SEP10Signer) BuildChallenge(account, memo string) (string, []byte, error) {
+func (s *SEP10Signer) BuildChallenge(account, memo, clientDomain string) (string, []byte, error) {
 	if err := s.ValidateAccount(account); err != nil {
 		return "", nil, err
+	}
+	clientDomain = strings.TrimSpace(clientDomain)
+	if clientDomain != "" {
+		normalized, err := NormalizeSEP10ClientDomain(clientDomain)
+		if err != nil {
+			return "", nil, err
+		}
+		if s.config.ClientDomains == nil {
+			return "", nil, errors.New("SEP-10 client_domain is not enabled")
+		}
+		clientDomain = normalized
 	}
 	var memoID *txnbuild.MemoID
 	if strings.TrimSpace(memo) != "" {
@@ -99,12 +121,23 @@ func (s *SEP10Signer) BuildChallenge(account, memo string) (string, []byte, erro
 		value := txnbuild.MemoID(parsed)
 		memoID = &value
 	}
-	transaction, err := txnbuild.BuildChallengeTx(
-		s.server.Seed(), account, s.config.WebAuthDomain, s.config.HomeDomain,
-		s.config.Network, s.config.Timebound, memoID,
+	var (
+		transaction *txnbuild.Transaction
+		err         error
 	)
-	if err != nil {
-		return "", nil, fmt.Errorf("building SEP-10 challenge transaction: %w", err)
+	if clientDomain != "" {
+		transaction, err = s.buildChallengeWithClientDomain(account, memoID, clientDomain)
+		if err != nil {
+			return "", nil, err
+		}
+	} else {
+		transaction, err = txnbuild.BuildChallengeTx(
+			s.server.Seed(), account, s.config.WebAuthDomain, s.config.HomeDomain,
+			s.config.Network, s.config.Timebound, memoID,
+		)
+		if err != nil {
+			return "", nil, fmt.Errorf("building SEP-10 challenge transaction: %w", err)
+		}
 	}
 	hash, err := sep10ChallengeHash(transaction, s.config.Network)
 	if err != nil {
@@ -117,32 +150,105 @@ func (s *SEP10Signer) BuildChallenge(account, memo string) (string, []byte, erro
 	return encoded, append([]byte(nil), hash[:]...), nil
 }
 
-func (s *SEP10Signer) VerifyChallenge(ctx context.Context, challenge string) (string, string, []byte, error) {
+// buildChallengeWithClientDomain mirrors txnbuild.BuildChallengeTx and appends
+// the client_domain manage_data operation. The upstream helper has no hook for
+// extra operations, so the envelope is assembled directly.
+func (s *SEP10Signer) buildChallengeWithClientDomain(account string, memo *txnbuild.MemoID, clientDomain string) (*txnbuild.Transaction, error) {
+	randomNonce := make([]byte, 48)
+	if _, err := cryptorand.Read(randomNonce); err != nil {
+		return nil, errors.New("generating SEP-10 challenge nonce")
+	}
+	clientNonce := make([]byte, 48)
+	if _, err := cryptorand.Read(clientNonce); err != nil {
+		return nil, errors.New("generating SEP-10 client domain nonce")
+	}
+	now := time.Now().UTC()
+	params := txnbuild.TransactionParams{
+		SourceAccount:        &txnbuild.SimpleAccount{AccountID: s.serverAccount, Sequence: 0},
+		IncrementSequenceNum: false,
+		Operations: []txnbuild.Operation{
+			&txnbuild.ManageData{
+				SourceAccount: account,
+				Name:          s.config.HomeDomain + " auth",
+				Value:         []byte(base64.StdEncoding.EncodeToString(randomNonce)),
+			},
+			&txnbuild.ManageData{
+				SourceAccount: s.serverAccount,
+				Name:          "web_auth_domain",
+				Value:         []byte(s.config.WebAuthDomain),
+			},
+			&txnbuild.ManageData{
+				SourceAccount: s.serverAccount,
+				Name:          clientDomain + " auth",
+				Value:         []byte(base64.StdEncoding.EncodeToString(clientNonce)),
+			},
+		},
+		BaseFee: txnbuild.MinBaseFee,
+		Preconditions: txnbuild.Preconditions{
+			TimeBounds: txnbuild.NewTimebounds(now.Unix(), now.Add(s.config.Timebound).Unix()),
+		},
+	}
+	if memo != nil {
+		params.Memo = memo
+	}
+	transaction, err := txnbuild.NewTransaction(params)
+	if err != nil {
+		return nil, fmt.Errorf("building SEP-10 client domain challenge: %w", err)
+	}
+	transaction, err = transaction.Sign(s.config.Network, s.server)
+	if err != nil {
+		return nil, fmt.Errorf("signing SEP-10 client domain challenge: %w", err)
+	}
+	return transaction, nil
+}
+
+func (s *SEP10Signer) VerifyChallenge(ctx context.Context, challenge string) (string, string, string, []byte, error) {
 	transaction, account, matchedHomeDomain, memo, err := txnbuild.ReadChallengeTx(
 		challenge, s.serverAccount, s.config.Network, s.config.WebAuthDomain, []string{s.config.HomeDomain},
 	)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("reading SEP-10 challenge transaction: %w", err)
+		return "", "", "", nil, fmt.Errorf("reading SEP-10 challenge transaction: %w", err)
 	}
 	if matchedHomeDomain != s.config.HomeDomain {
-		return "", "", nil, errors.New("SEP-10 home domain mismatch")
+		return "", "", "", nil, errors.New("SEP-10 home domain mismatch")
 	}
 	if err := s.ValidateAccount(account); err != nil {
-		return "", "", nil, err
+		return "", "", "", nil, err
+	}
+	clientDomain, err := s.clientDomainOperation(transaction)
+	if err != nil {
+		return "", "", "", nil, err
 	}
 	baseAccount, err := sep10ClassicAccount(account)
 	if err != nil {
-		return "", "", nil, err
+		return "", "", "", nil, err
 	}
 	signers, threshold, err := s.requiredSigners(ctx, baseAccount)
 	if err != nil {
-		return "", "", nil, err
+		return "", "", "", nil, err
 	}
-	if _, err := txnbuild.VerifyChallengeTxThreshold(
+	var clientSigningKey string
+	if clientDomain != "" {
+		if s.config.ClientDomains == nil {
+			return "", "", "", nil, errors.New("SEP-10 client_domain is not enabled")
+		}
+		clientSigningKey, err = s.config.ClientDomains.SigningKey(ctx, clientDomain)
+		if err != nil {
+			return "", "", "", nil, fmt.Errorf("resolving SEP-10 client domain: %w", err)
+		}
+		// The client domain key must sign, but it must not contribute weight to
+		// the wallet account threshold.
+		signers[clientSigningKey] = 0
+	}
+	signersFound, err := txnbuild.VerifyChallengeTxThreshold(
 		challenge, s.serverAccount, s.config.Network, s.config.WebAuthDomain,
 		[]string{s.config.HomeDomain}, threshold, signers,
-	); err != nil {
-		return "", "", nil, fmt.Errorf("verifying SEP-10 wallet signature: %w", err)
+	)
+	if err != nil {
+		return "", "", "", nil, fmt.Errorf("verifying SEP-10 wallet signature: %w", err)
+	}
+	if clientSigningKey != "" && !containsString(signersFound, clientSigningKey) {
+		return "", "", "", nil, errors.New("SEP-10 client domain signature is missing")
 	}
 	memoValue := ""
 	if memo != nil {
@@ -150,9 +256,43 @@ func (s *SEP10Signer) VerifyChallenge(ctx context.Context, challenge string) (st
 	}
 	hash, err := sep10ChallengeHash(transaction, s.config.Network)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("hashing signed SEP-10 challenge: %w", err)
+		return "", "", "", nil, fmt.Errorf("hashing signed SEP-10 challenge: %w", err)
 	}
-	return account, memoValue, append([]byte(nil), hash[:]...), nil
+	return account, memoValue, clientDomain, append([]byte(nil), hash[:]...), nil
+}
+
+// clientDomainOperation finds the SEP-10 client_domain marker: a server-sourced
+// manage_data operation named "<domain> auth" with a 48-byte base64 nonce.
+func (s *SEP10Signer) clientDomainOperation(transaction *txnbuild.Transaction) (string, error) {
+	for _, operation := range transaction.Operations() {
+		data, ok := operation.(*txnbuild.ManageData)
+		if !ok || data.SourceAccount != s.serverAccount {
+			continue
+		}
+		name := strings.TrimSuffix(data.Name, " auth")
+		if name == data.Name || name == s.config.HomeDomain || name == "" {
+			continue
+		}
+		domain, err := NormalizeSEP10ClientDomain(name)
+		if err != nil {
+			return "", fmt.Errorf("invalid SEP-10 client domain operation: %w", err)
+		}
+		nonce, err := base64.StdEncoding.DecodeString(string(data.Value))
+		if err != nil || len(nonce) != 48 {
+			return "", errors.New("invalid SEP-10 client domain nonce")
+		}
+		return domain, nil
+	}
+	return "", nil
+}
+
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
 }
 
 // requiredSigners builds the signer summary used for threshold verification.
@@ -277,6 +417,7 @@ func (l *HorizonSEP10AccountLoader) LoadSigners(ctx context.Context, accountID s
 }
 
 var (
-	_ usecase.SEP10Signer = (*SEP10Signer)(nil)
-	_ SEP10AccountLoader  = (*HorizonSEP10AccountLoader)(nil)
+	_ usecase.SEP10Signer          = (*SEP10Signer)(nil)
+	_ SEP10ClientDomainKeyResolver = (*SEP10ClientDomainResolver)(nil)
+	_ SEP10AccountLoader           = (*HorizonSEP10AccountLoader)(nil)
 )

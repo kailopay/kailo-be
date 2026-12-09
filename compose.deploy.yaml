@@ -185,6 +185,8 @@ services:
         environment:
             <<: *app-environment
             SEP10_SIGNING_SECRET: ${SEP10_SIGNING_SECRET:?SEP10_SIGNING_SECRET is required}
+            SEP10_TOKEN_SECRET: ${SEP10_TOKEN_SECRET:-}
+            SEP10_CLIENT_DOMAIN_TIMEOUT: ${SEP10_CLIENT_DOMAIN_TIMEOUT:-5s}
             DATABASE_DSN: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable&TimeZone=UTC"
             MINIO_ENDPOINT: minio:9000
             MINIO_ACCESS_KEY: ${MINIO_ROOT_USER}

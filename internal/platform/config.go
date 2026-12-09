@@ -97,8 +97,9 @@ type AnchorConfig struct {
 }
 
 type SEP10Config struct {
-	SigningSecret string
-	TokenSecret   string
+	SigningSecret       string
+	TokenSecret         string
+	ClientDomainTimeout time.Duration
 }
 
 type PersonaConfig struct {
@@ -194,8 +195,9 @@ func Load() (Config, error) {
 		Anchor: AnchorConfig{
 			BaseURL: strings.TrimRight(strings.TrimSpace(v.GetString("anchor.base_url")), "/"),
 			SEP10: SEP10Config{
-				SigningSecret: strings.TrimSpace(v.GetString("anchor.sep10.signing_secret")),
-				TokenSecret:   strings.TrimSpace(v.GetString("anchor.sep10.token_secret")),
+				SigningSecret:       strings.TrimSpace(v.GetString("anchor.sep10.signing_secret")),
+				TokenSecret:         strings.TrimSpace(v.GetString("anchor.sep10.token_secret")),
+				ClientDomainTimeout: v.GetDuration("anchor.sep10.client_domain_timeout"),
 			},
 			TestAutoApproveKYC: v.GetBool("anchor.test_auto_approve_kyc"),
 		},
@@ -664,6 +666,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("auth.email_link_base_url", "http://localhost:3001")
 	v.SetDefault("anchor.base_url", "http://localhost:8080")
 	v.SetDefault("anchor.sep10.signing_secret", "")
+	v.SetDefault("anchor.sep10.client_domain_timeout", 5*time.Second)
 	v.SetDefault("anchor.test_auto_approve_kyc", false)
 	v.SetDefault("persona.base_url", "https://api.withpersona.com")
 	v.SetDefault("persona.hosted_flow_url", "https://inquiry.withpersona.com/verify")
@@ -746,6 +749,7 @@ func environmentBindings() map[string]string {
 		"anchor.base_url":                          "ANCHOR_BASE_URL",
 		"anchor.sep10.signing_secret":              "SEP10_SIGNING_SECRET",
 		"anchor.sep10.token_secret":                "SEP10_TOKEN_SECRET",
+		"anchor.sep10.client_domain_timeout":       "SEP10_CLIENT_DOMAIN_TIMEOUT",
 		"anchor.test_auto_approve_kyc":             "SEP24_TEST_AUTO_APPROVE_KYC",
 		"google.client_id":                         "GOOGLE_CLIENT_ID",
 		"google.client_secret":                     "GOOGLE_CLIENT_SECRET",

@@ -285,6 +285,7 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("creating SEP-10 account loader: %w", err)
 	}
+	sep10ClientDomains := stellaradapter.NewSEP10ClientDomainResolver(cfg.Anchor.SEP10.ClientDomainTimeout)
 	sep10Signer, err := stellaradapter.NewSEP10Signer(stellaradapter.SEP10SignerConfig{
 		ServerSecret:  cfg.Anchor.SEP10.SigningSecret,
 		Network:       cfg.Week1.Stellar.NetworkPassphrase,
@@ -292,6 +293,7 @@ func run(ctx context.Context) error {
 		HomeDomain:    anchorURL.Host,
 		Timebound:     5 * time.Minute,
 		AccountLoader: sep10AccountLoader,
+		ClientDomains: sep10ClientDomains,
 	})
 	if err != nil {
 		return fmt.Errorf("creating SEP-10 signer: %w", err)

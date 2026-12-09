@@ -79,7 +79,7 @@ func TestRouterRegistersSEP10AuthEndpoints(t *testing.T) {
 	health := NewHealthHandler(func(context.Context) error { return nil }, time.Second, nil)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	requireSession := middleware.RequireSession(fakeSessionAuthenticator{user: auth.AuthenticatedUser{User: auth.UserProfile{ID: "user-id"}}})
-	sep10Handler := NewSEP10Handler(sep10HandlerServiceFake{}, logger)
+	sep10Handler := NewSEP10Handler(&sep10HandlerServiceFake{}, logger)
 	router, err := NewRouter(logger, health, authHandler, requireSession, WithSEP10(sep10Handler))
 	if err != nil {
 		t.Fatalf("NewRouter() error = %v", err)

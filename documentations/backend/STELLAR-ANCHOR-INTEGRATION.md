@@ -154,7 +154,7 @@ canonical wallet-owned SEP-24 routes:
 
 | Method | Path | Auth | Purpose |
 |---|---|---|---|
-| `GET` | `/auth?account=G...` | None | Create a SEP-10 challenge transaction |
+| `GET` | `/auth?account=G...&client_domain=wallet.example.com` | None | Create a SEP-10 challenge, optionally binding a wallet `client_domain` |
 | `POST` | `/auth` | None | Exchange a signed challenge for a bearer JWT |
 | `POST` | `/sep24/transactions/deposit/interactive` | SEP-10 bearer JWT | Create a wallet-owned interactive deposit session |
 | `POST` | `/sep24/transactions/withdraw/interactive` | SEP-10 bearer JWT | Create a wallet-owned interactive withdrawal session |
@@ -171,9 +171,14 @@ Minimum behavior:
 - Withdrawal requests support `asset_code=KXLM`, the exact KXLM `amount`, and an
   optional `quote_id`. The interactive page collects a non-empty synthetic
   `destination_token`; it never accepts or contacts a real bank account.
-- `/sep24/info` labels deposit bounds as `idr_minor` and withdrawal bounds as
-  `KXLM`; the distinction is intentional because deposit quotes are fiat
-  denominated in this sandbox.
+- `/sep24/info` advertises deposit and withdrawal bounds in KXLM units and uses
+  the standard `fee_fixed`/`fee_percent` shape; the sandbox-specific
+  `amount_minor` field remains available on legacy initiation.
+- `client_domain` is optional. When present, the challenge adds a
+  `<client_domain> auth` `manage_data` operation and requires the wallet domain's
+  `SIGNING_KEY` (from `https://<client_domain>/.well-known/stellar.toml`) to sign
+  it. The key is fetched over HTTPS with DNS pinning and private-address
+  rejection, and the domain is bound into the JWT `client_domain` claim.
 - Initiation creates a durable interactive session before any order exists. The
   browser URL contains only a short-lived opaque token; the server stores its
   hash. The browser must establish a KailoPay retail session, link that user to

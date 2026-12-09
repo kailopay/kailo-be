@@ -9,31 +9,35 @@ import (
 	"time"
 
 	"github.com/febry3/kailopay-be/internal/entity"
+	"github.com/go-jose/go-jose/v4"
 	"github.com/stellar/go-stellar-sdk/keypair"
 )
 
 type sep10SignerFake struct {
-	challenge     string
-	challengeHash []byte
-	account       string
-	memo          string
-	buildErr      error
-	verifyErr     error
-	validateErr   error
+	challenge         string
+	challengeHash     []byte
+	account           string
+	memo              string
+	clientDomain      string
+	builtClientDomain string
+	buildErr          error
+	verifyErr         error
+	validateErr       error
 }
 
-func (f *sep10SignerFake) BuildChallenge(string, string) (string, []byte, error) {
+func (f *sep10SignerFake) BuildChallenge(_, _, clientDomain string) (string, []byte, error) {
 	if f.buildErr != nil {
 		return "", nil, f.buildErr
 	}
+	f.builtClientDomain = clientDomain
 	return f.challenge, append([]byte(nil), f.challengeHash...), nil
 }
 
-func (f *sep10SignerFake) VerifyChallenge(context.Context, string) (string, string, []byte, error) {
+func (f *sep10SignerFake) VerifyChallenge(context.Context, string) (string, string, string, []byte, error) {
 	if f.verifyErr != nil {
-		return "", "", nil, f.verifyErr
+		return "", "", "", nil, f.verifyErr
 	}
-	return f.account, f.memo, append([]byte(nil), f.challengeHash...), nil
+	return f.account, f.memo, f.clientDomain, append([]byte(nil), f.challengeHash...), nil
 }
 
 func (f *sep10SignerFake) ValidateAccount(string) error { return f.validateErr }
@@ -98,7 +102,7 @@ func TestSEP10ChallengeStoresOnlyHashAndReturnsTransaction(t *testing.T) {
 	repository := &sep10ChallengeRepositoryFake{}
 	service := newSEP10TestService(t, signer, repository, &now, "sep10")
 
-	view, err := service.Challenge(context.Background(), "GACCOUNT", "")
+	view, err := service.Challenge(context.Background(), "GACCOUNT", "", "")
 	if err != nil {
 		t.Fatalf("Challenge() error = %v", err)
 	}
@@ -222,15 +226,15 @@ func TestSEP10ChallengeEnforcesSharedAccountMemoConsistency(t *testing.T) {
 	signer := &sep10SignerFake{challenge: "challenge", challengeHash: []byte("hash")}
 	repository := &sep10ChallengeRepositoryFake{withMemo: true}
 	service := newSEP10TestService(t, signer, repository, &now, "sep10")
-	if _, err := service.Challenge(context.Background(), "GACCOUNT", ""); !errors.Is(err, ErrSEP10MemoInconsistent) {
+	if _, err := service.Challenge(context.Background(), "GACCOUNT", "", ""); !errors.Is(err, ErrSEP10MemoInconsistent) {
 		t.Fatalf("Challenge(without memo) error = %v, want memo inconsistency", err)
 	}
 	repository.withMemo, repository.withoutMemo = false, true
-	if _, err := service.Challenge(context.Background(), "GACCOUNT", "42"); !errors.Is(err, ErrSEP10MemoInconsistent) {
+	if _, err := service.Challenge(context.Background(), "GACCOUNT", "42", ""); !errors.Is(err, ErrSEP10MemoInconsistent) {
 		t.Fatalf("Challenge(with memo) error = %v, want memo inconsistency", err)
 	}
 	repository.withoutMemo = false
-	if _, err := service.Challenge(context.Background(), "GACCOUNT", "not-a-memo"); !errors.Is(err, ErrSEP10InvalidAccount) {
+	if _, err := service.Challenge(context.Background(), "GACCOUNT", "not-a-memo", ""); !errors.Is(err, ErrSEP10InvalidAccount) {
 		t.Fatalf("Challenge(invalid memo) error = %v, want invalid account", err)
 	}
 }
@@ -296,5 +300,59 @@ func TestSEP10AuthorizeChallengeVerifiesEdDSAAuthorizationHeader(t *testing.T) {
 	}
 	if err := service.AuthorizeChallenge(context.Background(), authorization[:len(authorization)-2]+"AA", key.Address(), "42"); !errors.Is(err, ErrSEP10InvalidAuthHeader) {
 		t.Fatalf("AuthorizeChallenge(tampered) error = %v", err)
+	}
+}
+
+func TestSEP10ClientDomainIsBoundToChallengeAndToken(t *testing.T) {
+	now := time.Date(2026, 9, 22, 12, 0, 0, 0, time.UTC)
+	signer := &sep10SignerFake{challenge: "challenge-x", challengeHash: []byte("hash"), account: "GACCOUNT"}
+	repository := &sep10ChallengeRepositoryFake{}
+	service := newSEP10TestService(t, signer, repository, &now, "sep10")
+
+	view, err := service.Challenge(context.Background(), "GACCOUNT", "", "Wallet.Example.COM")
+	if err != nil {
+		t.Fatalf("Challenge(client_domain) error = %v", err)
+	}
+	if view.Transaction != "challenge-x" || signer.builtClientDomain != "wallet.example.com" {
+		t.Fatalf("challenge = %+v, built domain = %q", view, signer.builtClientDomain)
+	}
+	if repository.created == nil || repository.created.ClientDomain != "wallet.example.com" {
+		t.Fatalf("stored challenge client domain = %+v", repository.created)
+	}
+
+	signer.clientDomain = "other.example.com"
+	if _, err := service.Exchange(context.Background(), "signed-challenge"); !errors.Is(err, ErrSEP10AccountMismatch) {
+		t.Fatalf("Exchange(mismatched client_domain) error = %v, want account mismatch", err)
+	}
+
+	signer.clientDomain = "wallet.example.com"
+	token, err := service.Exchange(context.Background(), "signed-challenge")
+	if err != nil {
+		t.Fatalf("Exchange() error = %v", err)
+	}
+	signed, err := jose.ParseSigned(token.Token, []jose.SignatureAlgorithm{jose.HS256})
+	if err != nil {
+		t.Fatalf("ParseSigned() error = %v", err)
+	}
+	var claims map[string]any
+	if err := json.Unmarshal(signed.UnsafePayloadWithoutVerification(), &claims); err != nil {
+		t.Fatalf("decoding claims: %v", err)
+	}
+	if claims["client_domain"] != "wallet.example.com" {
+		t.Fatalf("token client_domain = %#v", claims["client_domain"])
+	}
+	principal, err := service.Authenticate(context.Background(), token.Token)
+	if err != nil || principal.ClientDomain != "wallet.example.com" {
+		t.Fatalf("Authenticate() = %+v, %v", principal, err)
+	}
+}
+
+func TestSEP10RejectsMalformedClientDomain(t *testing.T) {
+	now := time.Date(2026, 9, 22, 12, 0, 0, 0, time.UTC)
+	service := newSEP10TestService(t, &sep10SignerFake{}, &sep10ChallengeRepositoryFake{}, &now, "sep10")
+	for _, domain := range []string{"https://wallet.example.com", "wallet.example.com/path", "localhost", "127.0.0.1"} {
+		if _, err := service.Challenge(context.Background(), "GACCOUNT", "", domain); !errors.Is(err, ErrSEP10InvalidClientDomain) {
+			t.Errorf("Challenge(%q) error = %v, want invalid client domain", domain, err)
+		}
 	}
 }

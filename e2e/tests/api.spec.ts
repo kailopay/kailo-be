@@ -104,3 +104,15 @@ test.describe('SEP-24 and SEP-38 protocol contract (real HTTP)', () => {
     await ctx.dispose();
   });
 });
+
+test.describe('SEP-10 client_domain', () => {
+  test('rejects a malformed client_domain before signing a challenge', async () => {
+    const ctx = await playwrightRequest.newContext({ baseURL });
+    const account = 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF';
+    for (const domain of ['localhost', '127.0.0.1', 'https://wallet.example.com']) {
+      const res = await ctx.get(`/auth?account=${account}&client_domain=${encodeURIComponent(domain)}`);
+      expect(res.status()).toBe(400);
+    }
+    await ctx.dispose();
+  });
+});

@@ -26,6 +26,7 @@ func NewSEP10Handler(service usecase.SEP10Service, logger *slog.Logger) *SEP10Ha
 func (h *SEP10Handler) Challenge(c *gin.Context) {
 	account := strings.TrimSpace(c.Query("account"))
 	memo := strings.TrimSpace(c.Query("memo"))
+	clientDomain := strings.TrimSpace(c.Query("client_domain"))
 	if account == "" {
 		h.writeError(c, "creating SEP-10 challenge", usecase.ErrSEP10InvalidAccount)
 		return
@@ -34,7 +35,7 @@ func (h *SEP10Handler) Challenge(c *gin.Context) {
 		h.writeError(c, "authorizing SEP-10 challenge request", err)
 		return
 	}
-	view, err := h.service.Challenge(c.Request.Context(), account, memo)
+	view, err := h.service.Challenge(c.Request.Context(), account, memo, clientDomain)
 	if err != nil {
 		h.writeError(c, "creating SEP-10 challenge", err)
 		return
@@ -89,7 +90,8 @@ func sep10ErrorMapping(err error) (string, int) {
 	switch {
 	case errors.Is(err, usecase.ErrSEP10InvalidAccount), errors.Is(err, usecase.ErrSEP10InvalidChallenge),
 		errors.Is(err, usecase.ErrSEP10ChallengeExpired), errors.Is(err, usecase.ErrSEP10AccountMismatch),
-		errors.Is(err, usecase.ErrSEP10MemoInconsistent), errors.Is(err, usecase.ErrSEP10InvalidAuthHeader):
+		errors.Is(err, usecase.ErrSEP10MemoInconsistent), errors.Is(err, usecase.ErrSEP10InvalidAuthHeader),
+		errors.Is(err, usecase.ErrSEP10InvalidClientDomain):
 		return "INVALID_REQUEST", http.StatusBadRequest
 	case errors.Is(err, usecase.ErrSEP10ChallengeConsumed):
 		return "CHALLENGE_REPLAYED", http.StatusBadRequest
