@@ -29,8 +29,21 @@ jobs:
           fi
       - name: Vet
         run: go vet ./...
+      - name: Verify module checksums
+        run: go mod verify
       - name: Build
         run: go build ./...
+      - name: Vulnerability scan
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+      - name: Dependency inventory
+        run: go list -m all | tee "$RUNNER_TEMP/go-modules.txt"
+      - name: Upload dependency inventory
+        uses: actions/upload-artifact@v4
+        with:
+          name: go-modules
+          path: ${{ runner.temp }}/go-modules.txt
       - name: Unit tests (race enabled)
         run: |
           packages=$(go list ./... | grep -v '/internal/repository$')

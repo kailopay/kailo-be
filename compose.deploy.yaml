@@ -164,12 +164,18 @@ services:
         command: ["/app/migrate"]
         restart: "no"
         environment:
-            <<: *app-environment
+            APP_ENV: ${APP_ENV:-production}
+            APP_VERSION: ${APP_VERSION:-0.1.0}
             DATABASE_DSN: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable&TimeZone=UTC"
-            MINIO_ENDPOINT: minio:9000
-            MINIO_ACCESS_KEY: ${MINIO_ROOT_USER}
-            MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD}
-            MINIO_USE_SSL: ${MINIO_USE_SSL:-true}
+            LOG_LEVEL: ${LOG_LEVEL:-info}
+            LOG_FORMAT: ${LOG_FORMAT:-json}
+        read_only: true
+        tmpfs:
+            - /tmp
+        security_opt:
+            - no-new-privileges:true
+        cap_drop:
+            - ALL
         depends_on:
             postgres:
                 condition: service_healthy
@@ -182,6 +188,13 @@ services:
             dockerfile: Dockerfile
         image: ${KAILOPAY_IMAGE:-kailopay:local}
         restart: unless-stopped
+        read_only: true
+        tmpfs:
+            - /tmp
+        security_opt:
+            - no-new-privileges:true
+        cap_drop:
+            - ALL
         environment:
             <<: *app-environment
             SEP10_SIGNING_SECRET: ${SEP10_SIGNING_SECRET:?SEP10_SIGNING_SECRET is required}
@@ -231,6 +244,13 @@ services:
         image: ${KAILOPAY_IMAGE:-kailopay:local}
         restart: unless-stopped
         command: ["/app/worker"]
+        read_only: true
+        tmpfs:
+            - /tmp
+        security_opt:
+            - no-new-privileges:true
+        cap_drop:
+            - ALL
         environment:
             <<: *app-environment
             DATABASE_DSN: "postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}?sslmode=disable&TimeZone=UTC"

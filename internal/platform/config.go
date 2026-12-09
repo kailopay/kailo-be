@@ -136,6 +136,53 @@ type GmailConfig struct {
 	Timeout     time.Duration
 }
 
+// MigrationConfig is the minimal configuration a migration job needs. It is
+// deliberately separate from Load so the job never receives signing, payment,
+// KYC, or object-storage credentials.
+type MigrationConfig struct {
+	App      AppConfig
+	Database DatabaseConfig
+	Logging  LoggingConfig
+}
+
+func LoadMigration() (MigrationConfig, error) {
+	v, err := loadSettings()
+	if err != nil {
+		return MigrationConfig{}, err
+	}
+	cfg := MigrationConfig{
+		App: AppConfig{
+			Environment: strings.ToLower(strings.TrimSpace(v.GetString("app.environment"))),
+			Version:     strings.TrimSpace(v.GetString("app.version")),
+		},
+		Database: DatabaseConfig{
+			DSN:             strings.TrimSpace(v.GetString("database.dsn")),
+			MaxOpenConns:    v.GetInt("database.max_open_conns"),
+			MaxIdleConns:    v.GetInt("database.max_idle_conns"),
+			ConnMaxLifetime: v.GetDuration("database.conn_max_lifetime"),
+			ConnMaxIdleTime: v.GetDuration("database.conn_max_idle_time"),
+			PingTimeout:     v.GetDuration("database.ping_timeout"),
+		},
+		Logging: LoggingConfig{
+			Level:  strings.TrimSpace(v.GetString("logging.level")),
+			Format: strings.TrimSpace(v.GetString("logging.format")),
+		},
+	}
+	if cfg.App.Environment == "" || cfg.Database.DSN == "" {
+		return MigrationConfig{}, errors.New("app environment and database DSN are required")
+	}
+	if err := validateDatabaseDSN(cfg.Database.DSN, cfg.App.Environment); err != nil {
+		return MigrationConfig{}, err
+	}
+	if cfg.Database.MaxOpenConns <= 0 || cfg.Database.PingTimeout <= 0 {
+		return MigrationConfig{}, errors.New("database pool configuration is invalid")
+	}
+	if !validLogLevel(cfg.Logging.Level) {
+		return MigrationConfig{}, fmt.Errorf("unsupported log level %q", cfg.Logging.Level)
+	}
+	return cfg, nil
+}
+
 func Load() (Config, error) {
 	v, err := loadSettings()
 	if err != nil {
@@ -353,6 +400,9 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.Database.DSN) == "" {
 		return errors.New("database DSN is required")
 	}
+	if err := validateDatabaseDSN(c.Database.DSN, c.App.Environment); err != nil {
+		return err
+	}
 	if c.Database.MaxOpenConns <= 0 || c.Database.MaxIdleConns < 0 ||
 		c.Database.MaxIdleConns > c.Database.MaxOpenConns {
 		return errors.New("database connection pool limits are invalid")
@@ -369,6 +419,14 @@ func (c Config) Validate() error {
 	}
 	if err := c.Auth.Validate(c.App.Environment); err != nil {
 		return err
+	}
+	if strings.EqualFold(c.App.Environment, "production") {
+		if provider := strings.ToLower(strings.TrimSpace(c.Email.Provider)); provider == "" || provider == "console" {
+			return errors.New("console email provider is not allowed outside local")
+		}
+		if mode := strings.TrimSpace(c.Week1.Offramp.PayoutMode); mode != "" && mode != OfframpPayoutModeDisabled {
+			return errors.New("simulated payout mode is not allowed outside local")
+		}
 	}
 	if err := c.Anchor.Validate(c.App.Environment); err != nil {
 		return err
@@ -568,7 +626,31 @@ func (c AuthConfig) Validate(environment string) error {
 	if !strings.EqualFold(environment, "local") && !c.CookieSecure {
 		return errors.New("auth cookie must be secure outside local")
 	}
+	if !strings.EqualFold(environment, "local") && c.CookieDomain == "" &&
+		!strings.HasPrefix(strings.ToLower(c.CookieName), "__host-") {
+		return errors.New("host-only auth cookies must use the __Host- prefix outside local")
+	}
 	return nil
+}
+
+// validateDatabaseDSN enforces verified TLS outside local development so a
+// production deployment cannot silently talk to PostgreSQL in plaintext.
+func validateDatabaseDSN(dsn, environment string) error {
+	if !strings.EqualFold(environment, "production") {
+		return nil
+	}
+	if parsed, err := url.Parse(dsn); err == nil && (parsed.Scheme == "postgres" || parsed.Scheme == "postgresql") {
+		if parsed.Query().Get("sslmode") == "verify-full" {
+			return nil
+		}
+		return errors.New("database DSN must use sslmode=verify-full in production")
+	}
+	for _, field := range strings.Fields(dsn) {
+		if field == "sslmode=verify-full" {
+			return nil
+		}
+	}
+	return errors.New("database DSN must use sslmode=verify-full in production")
 }
 
 func validateCookieDomain(raw string) error {

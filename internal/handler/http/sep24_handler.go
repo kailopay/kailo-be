@@ -649,7 +649,7 @@ func (h *Sep24Handler) setInteractiveCookie(c *gin.Context, token string) {
 		MaxAge:   15 * 60,
 		HttpOnly: true,
 		Secure:   h.config.CookieSecure,
-		SameSite: http.SameSiteLaxMode,
+		SameSite: http.SameSiteStrictMode,
 	})
 }
 

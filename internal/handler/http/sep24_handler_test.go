@@ -337,7 +337,7 @@ func TestSEP24InteractiveGETExchangesTokenWithoutMutating(t *testing.T) {
 	if len(cookies) != 1 || !cookies[0].HttpOnly || cookies[0].Path != "/sep24/interactive" {
 		t.Fatalf("interactive cookie = %+v", cookies)
 	}
-	if cookies[0].SameSite != http.SameSiteLaxMode {
+	if cookies[0].SameSite != http.SameSiteStrictMode {
 		t.Fatalf("cookie SameSite = %v", cookies[0].SameSite)
 	}
 	if fake.linkCalls != 0 || fake.completeCalls != 0 {

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/febry3/kailopay-be/internal/handler/middleware"
 	openapi "github.com/febry3/kailopay-be/openapi"
@@ -214,11 +215,19 @@ func NewRouter(logger *slog.Logger, health *HealthHandler, authHandler *AuthHand
 		}
 	}
 
+	clientKey := func(c *gin.Context) string { return c.ClientIP() }
+	authLimiter := middleware.RateLimit(20, time.Minute, clientKey)
+	sep10Limiter := middleware.RateLimit(30, time.Minute, clientKey)
+	quoteLimiter := middleware.RateLimit(60, time.Minute, clientKey)
+	callbackLimiter := middleware.RateLimit(120, time.Minute, clientKey)
+
 	router := gin.New()
 	router.Use(
 		middleware.RequestID(),
 		middleware.Recovery(logger),
 		middleware.Logging(logger),
+		middleware.SecurityHeaders(),
+		middleware.RequireFetchMetadata(),
 		protocolCORS,
 	)
 	// Kubernetes-style probes are the canonical endpoints. The aliases keep
@@ -233,19 +242,19 @@ func NewRouter(logger *slog.Logger, health *HealthHandler, authHandler *AuthHand
 		c.Redirect(http.StatusPermanentRedirect, "/docs/")
 	})
 	router.GET("/docs/*path", gin.WrapH(http.StripPrefix("/docs", documentationHandler)))
-	router.POST("/auth/register", authHandler.Register)
-	router.POST("/auth/login", authHandler.Login)
+	router.POST("/auth/register", authLimiter, authHandler.Register)
+	router.POST("/auth/login", authLimiter, authHandler.Login)
 	if configured.sep10 != nil {
-		router.GET("/auth", configured.sep10.Challenge)
-		router.POST("/auth", configured.sep10.Exchange)
+		router.GET("/auth", sep10Limiter, configured.sep10.Challenge)
+		router.POST("/auth", sep10Limiter, configured.sep10.Exchange)
 	}
-	router.GET("/auth/google/login", authHandler.GoogleLogin)
-	router.GET("/auth/google/callback", authHandler.GoogleCallback)
-	router.POST("/auth/logout", authHandler.Logout)
-	router.POST("/auth/email/verify", authHandler.VerifyEmail)
-	router.POST("/auth/email/resend", authHandler.ResendVerification)
-	router.POST("/auth/password/forgot", authHandler.ForgotPassword)
-	router.POST("/auth/password/reset", authHandler.ResetPassword)
+	router.GET("/auth/google/login", authLimiter, authHandler.GoogleLogin)
+	router.GET("/auth/google/callback", authLimiter, authHandler.GoogleCallback)
+	router.POST("/auth/logout", authLimiter, authHandler.Logout)
+	router.POST("/auth/email/verify", authLimiter, authHandler.VerifyEmail)
+	router.POST("/auth/email/resend", authLimiter, authHandler.ResendVerification)
+	router.POST("/auth/password/forgot", authLimiter, authHandler.ForgotPassword)
+	router.POST("/auth/password/reset", authLimiter, authHandler.ResetPassword)
 	authRoutes := router.Group("/auth")
 	authRoutes.Use(requireSession)
 	authRoutes.POST("/password/change", authHandler.ChangePassword)
@@ -266,7 +275,7 @@ func NewRouter(logger *slog.Logger, health *HealthHandler, authHandler *AuthHand
 		kycRoutes.Use(requireSession)
 		kycRoutes.GET("", configured.kyc.Status)
 		kycRoutes.POST("/inquiry", configured.kyc.Inquiry)
-		router.POST("/callbacks/kyc/persona", gin.WrapH(configured.kyc))
+		router.POST("/callbacks/kyc/persona", callbackLimiter, gin.WrapH(configured.kyc))
 	}
 	if configured.webhooks != nil {
 		if configured.developerMode == nil {
@@ -322,10 +331,10 @@ func NewRouter(logger *slog.Logger, health *HealthHandler, authHandler *AuthHand
 		onrampRoutes.GET("/orders/:id", configured.onramp.Get)
 	}
 	if configured.quote != nil {
-		router.POST("/v1/quotes", configured.quote.Create)
+		router.POST("/v1/quotes", quoteLimiter, configured.quote.Create)
 	}
 	if configured.xenditCallback != nil {
-		router.POST("/callbacks/payments/xendit", gin.WrapH(configured.xenditCallback))
+		router.POST("/callbacks/payments/xendit", callbackLimiter, gin.WrapH(configured.xenditCallback))
 	}
 	if configured.sep24 != nil {
 		router.GET("/.well-known/stellar.toml", configured.sep24.StellarToml)

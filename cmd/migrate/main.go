@@ -17,7 +17,7 @@ func main() {
 }
 
 func run(ctx context.Context) error {
-	cfg, err := platform.Load()
+	cfg, err := platform.LoadMigration()
 	if err != nil {
 		return fmt.Errorf("loading config: %w", err)
 	}

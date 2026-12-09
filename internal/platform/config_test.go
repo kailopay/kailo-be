@@ -594,3 +594,70 @@ func TestHTTPConfigValidateAcceptsLocalHTTPOrigin(t *testing.T) {
 		t.Fatalf("Validate() error = %v", err)
 	}
 }
+
+func TestProductionRejectsUnsafeTransportAndProviders(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		dsn  string
+		want bool
+	}{
+		{name: "verify-full URL", dsn: "postgres://u:p@db:5432/k?sslmode=verify-full", want: true},
+		{name: "verify-full keyword", dsn: "host=db user=u password=p dbname=k sslmode=verify-full", want: true},
+		{name: "require is not enough", dsn: "postgres://u:p@db:5432/k?sslmode=require"},
+		{name: "plaintext", dsn: "postgres://u:p@db:5432/k?sslmode=disable"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateDatabaseDSN(tt.dsn, "production")
+			if tt.want && err != nil {
+				t.Fatalf("validateDatabaseDSN() error = %v", err)
+			}
+			if !tt.want && err == nil {
+				t.Fatal("validateDatabaseDSN() accepted an unsafe DSN")
+			}
+		})
+	}
+	if err := validateDatabaseDSN("postgres://u:p@db:5432/k?sslmode=disable", "local"); err != nil {
+		t.Fatalf("local DSN rejected: %v", err)
+	}
+
+	auth := validAuthConfig()
+	auth.CookieName = "kailopay_session"
+	auth.CookieDomain = ""
+	auth.CookieSecure = true
+	if err := auth.Validate("production"); err == nil {
+		t.Fatal("production accepted a host-only cookie without __Host- prefix")
+	}
+	auth.CookieName = "__Host-kailopay_session"
+	if err := auth.Validate("production"); err != nil {
+		t.Fatalf("production rejected a __Host- cookie: %v", err)
+	}
+}
+
+func TestLoadMigrationNeedsOnlyDatabaseSettings(t *testing.T) {
+	t.Setenv("APP_ENV", "local")
+	t.Setenv("DATABASE_DSN", "postgres://postgres:postgres@localhost:5432/kailopay?sslmode=disable&TimeZone=UTC")
+	cfg, err := LoadMigration()
+	if err != nil {
+		t.Fatalf("LoadMigration() error = %v, want success without provider secrets", err)
+	}
+	if cfg.Database.DSN == "" || cfg.Database.MaxOpenConns <= 0 {
+		t.Fatalf("migration database config = %+v", cfg.Database)
+	}
+}
+
+func TestLoadRejectsUnsafeProductionEmailAndPayout(t *testing.T) {
+	setValidAuthEnv(t)
+	t.Setenv("APP_ENV", "production")
+	t.Setenv("DATABASE_DSN", "postgres://postgres:postgres@db:5432/kailopay?sslmode=verify-full&TimeZone=UTC")
+	t.Setenv("EMAIL_PROVIDER", "console")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "console email") {
+		t.Fatalf("Load(console email) error = %v, want console rejection", err)
+	}
+
+	t.Setenv("EMAIL_PROVIDER", "gmail")
+	t.Setenv("GMAIL_USERNAME", "ops@example.com")
+	t.Setenv("GMAIL_APP_PASSWORD", "app-password")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "simulated payout") {
+		t.Fatalf("Load(simulated payout) error = %v, want payout rejection", err)
+	}
+}
