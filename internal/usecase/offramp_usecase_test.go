@@ -325,7 +325,7 @@ func TestFederationResolverOnlyResolvesDemoNames(t *testing.T) {
 		t.Fatalf("resolve = %q/%q/%v", address, memo, ok)
 	}
 	for _, query := range []string{"", "noseparator", "wrong*xendit", "*kailopay", "bad name*kailopay",
-		strings.Repeat("a", 29) + "*kailopay", "evil<script>*kailopay"} {
+		strings.Repeat("a", 25) + "*kailopay", strings.Repeat("a", 29) + "*kailopay", "evil<script>*kailopay"} {
 		if address, _, ok := resolver.Resolve(query); ok {
 			t.Errorf("query %q resolved to %s, want rejection", query, address)
 		}

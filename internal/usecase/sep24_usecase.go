@@ -445,11 +445,12 @@ const federationDomain = "kailopay"
 func (r *FederationResolver) Resolve(query string) (address, memo string, ok bool) {
 	query = strings.TrimSpace(strings.ToLower(query))
 	name, domain, found := strings.Cut(query, "*")
-	if !found || domain != federationDomain || name == "" || len(name) > 28 ||
+	memo = "fed-" + name
+	if !found || domain != federationDomain || name == "" || len(memo) > 28 ||
 		strings.ContainsAny(name, " \t\r\n") || !isFederationNameSafe(name) {
 		return "", "", false
 	}
-	return r.DepositAccount, "fed-" + name, true
+	return r.DepositAccount, memo, true
 }
 
 func isFederationNameSafe(name string) bool {

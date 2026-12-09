@@ -42,13 +42,17 @@ func TestSEP38PriceReturnsStandardShape(t *testing.T) {
 	if response.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %q", response.Code, response.Body.String())
 	}
-	var payload map[string]string
+	var payload map[string]any
 	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decoding response: %v", err)
 	}
 	if payload["total_price"] != "2525" || payload["price"] != "2500" ||
 		payload["sell_amount"] != "100000" || payload["buy_amount"] != "39.6039603" {
 		t.Fatalf("payload = %#v", payload)
+	}
+	fee, ok := payload["fee"].(map[string]any)
+	if !ok || fee["total"] != "0" || fee["asset"] != usecase.Sep38IDRAsset {
+		t.Fatalf("fee = %#v, want a zero fee object", payload["fee"])
 	}
 }
 

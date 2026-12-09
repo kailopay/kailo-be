@@ -49,6 +49,7 @@ func (h *Sep38Handler) CreateQuote(c *gin.Context) {
 		BuyAmount          string `json:"buy_amount"`
 		SellDeliveryMethod string `json:"sell_delivery_method"`
 		BuyDeliveryMethod  string `json:"buy_delivery_method"`
+		Context            string `json:"context"`
 	}
 	if err := c.ShouldBindJSON(&request); err != nil {
 		h.writeError(c, usecase.ErrInvalidSEP38Request)
@@ -57,7 +58,7 @@ func (h *Sep38Handler) CreateQuote(c *gin.Context) {
 	quote, err := h.quotes.Create(c.Request.Context(), principal, usecase.Sep38QuoteRequest{
 		SellAsset: request.SellAsset, BuyAsset: request.BuyAsset, SellAmount: request.SellAmount,
 		BuyAmount: request.BuyAmount, SellDeliveryMethod: request.SellDeliveryMethod,
-		BuyDeliveryMethod: request.BuyDeliveryMethod,
+		BuyDeliveryMethod: request.BuyDeliveryMethod, Context: request.Context,
 	})
 	if err != nil {
 		h.writeQuoteError(c, err)
@@ -89,7 +90,9 @@ func (h *Sep38Handler) writeQuoteStatus(c *gin.Context, status int, quote usecas
 		"id": quote.QuoteID, "quote_id": quote.QuoteID,
 		"sell_asset": quote.SellAsset, "buy_asset": quote.BuyAsset,
 		"sell_amount": quote.SellAmount, "buy_amount": quote.BuyAmount,
-		"price": quote.Price, "spread_bps": quote.SpreadBPS, "expires_at": quote.ExpiresAt,
+		"price": quote.Price, "total_price": quote.Price,
+		"fee":        gin.H{"total": "0", "asset": quote.SellAsset},
+		"spread_bps": quote.SpreadBPS, "expires_at": quote.ExpiresAt,
 	}
 	if quote.DeliveryMethod != "" {
 		response["delivery_method"] = quote.DeliveryMethod
@@ -127,16 +130,10 @@ func (h *Sep38Handler) Info(c *gin.Context) {
 		"assets": []gin.H{
 			{"asset": h.assetIdentifier()},
 			{
-				"asset": usecase.Sep38IDRAsset,
-				"sell_delivery_methods": []gin.H{
-					{"name": "xendit", "description": "Pay IDR using the hosted sandbox checkout."},
-					{"name": "qris", "description": "Pay IDR using QRIS in the hosted sandbox checkout."},
-					{"name": "bri_va", "description": "Pay IDR using a BRI virtual account in the hosted sandbox checkout."},
-				},
-				"buy_delivery_methods": []gin.H{
-					{"name": "sandbox_bank_transfer", "description": "Receive IDR through the sandbox payout simulation."},
-				},
-				"country_codes": []string{"ID"},
+				"asset":                 usecase.Sep38IDRAsset,
+				"sell_delivery_methods": sep38DeliveryMethods(usecase.Sep38IDRSellDeliveryMethods),
+				"buy_delivery_methods":  sep38DeliveryMethods(usecase.Sep38IDRBuyDeliveryMethods),
+				"country_codes":         []string{"ID"},
 			},
 		},
 	})
@@ -165,6 +162,21 @@ func (h *Sep38Handler) Prices(c *gin.Context) {
 }
 
 func (h *Sep38Handler) Price(c *gin.Context) {
+	contextValue := strings.TrimSpace(c.Query("context"))
+	if contextValue != "" && !usecase.ValidSEP38Context(contextValue) {
+		h.writeError(c, usecase.ErrInvalidSEP38Request)
+		return
+	}
+	sellMethod := strings.TrimSpace(c.Query("sell_delivery_method"))
+	buyMethod := strings.TrimSpace(c.Query("buy_delivery_method"))
+	if sellMethod != "" && !usecase.ValidSEP38DeliveryMethod(usecase.Sep38IDRAsset, sellMethod) {
+		h.writeError(c, usecase.ErrInvalidSEP38Request)
+		return
+	}
+	if buyMethod != "" && !usecase.ValidSEP38DeliveryMethod(usecase.Sep38IDRAsset, buyMethod) {
+		h.writeError(c, usecase.ErrInvalidSEP38Request)
+		return
+	}
 	request := usecase.Sep38PriceRequest{
 		SellAsset:  c.Query("sell_asset"),
 		BuyAsset:   c.Query("buy_asset"),
@@ -183,7 +195,22 @@ func (h *Sep38Handler) Price(c *gin.Context) {
 		"sell_amount": price.SellAmount,
 		"buy_asset":   price.BuyAsset,
 		"buy_amount":  price.BuyAmount,
+		"fee":         gin.H{"total": "0", "asset": price.SellAsset},
 	})
+}
+
+func sep38DeliveryMethods(names []string) []gin.H {
+	descriptions := map[string]string{
+		"xendit":                "Pay IDR using the hosted sandbox checkout.",
+		"qris":                  "Pay IDR using QRIS in the hosted sandbox checkout.",
+		"bri_va":                "Pay IDR using a BRI virtual account in the hosted sandbox checkout.",
+		"sandbox_bank_transfer": "Receive IDR through the sandbox payout simulation.",
+	}
+	methods := make([]gin.H, 0, len(names))
+	for _, name := range names {
+		methods = append(methods, gin.H{"name": name, "description": descriptions[name]})
+	}
+	return methods
 }
 
 func (h *Sep38Handler) sep38PairFromQuery(c *gin.Context) (string, string, bool) {

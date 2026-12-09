@@ -376,7 +376,7 @@ func NewRouter(logger *slog.Logger, health *HealthHandler, authHandler *AuthHand
 
 func protocolCORS(c *gin.Context) {
 	path := c.Request.URL.Path
-	protocol := path == "/auth" || path == "/.well-known/stellar.toml" || strings.HasPrefix(path, "/sep24") || strings.HasPrefix(path, "/sep38")
+	protocol := path == "/auth" || path == "/federation" || path == "/.well-known/stellar.toml" || strings.HasPrefix(path, "/sep24") || strings.HasPrefix(path, "/sep38")
 	if !protocol {
 		c.Next()
 		return

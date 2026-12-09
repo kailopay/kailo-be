@@ -28,7 +28,7 @@ func TestSEP38QuoteLifecycleIsWalletOwnedAndSingleUse(t *testing.T) {
 	principal := SEP10Principal{Account: "GACCOUNT"}
 	created, err := service.Create(context.Background(), principal, Sep38QuoteRequest{
 		SellAsset: Sep38IDRAsset, BuyAsset: Sep38XLMAsset, SellAmount: "100000",
-		SellDeliveryMethod: "xendit",
+		SellDeliveryMethod: "xendit", Context: "sep24",
 	})
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
@@ -71,13 +71,17 @@ func TestSEP38QuoteRejectsExpiredQuote(t *testing.T) {
 	}
 	created, err := service.Create(context.Background(), SEP10Principal{Account: "GACCOUNT"}, Sep38QuoteRequest{
 		SellAsset: Sep38IDRAsset, BuyAsset: Sep38XLMAsset, SellAmount: "100000",
+		SellDeliveryMethod: "xendit", Context: "sep24",
 	})
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
 	service.config.Now = func() time.Time { return now.Add(2 * time.Minute) }
-	if _, err := service.Get(context.Background(), SEP10Principal{Account: "GACCOUNT"}, created.QuoteID); !errors.Is(err, ErrSEP38QuoteExpired) {
-		t.Fatalf("Get(expired) error = %v, want %v", err, ErrSEP38QuoteExpired)
+	if _, err := service.Get(context.Background(), SEP10Principal{Account: "GACCOUNT"}, created.QuoteID); err != nil {
+		t.Fatalf("Get(expired) error = %v, want retrievable quote", err)
+	}
+	if err := service.Consume(context.Background(), SEP10Principal{Account: "GACCOUNT"}, created.QuoteID); !errors.Is(err, ErrSEP38QuoteExpired) {
+		t.Fatalf("Consume(expired) error = %v, want %v", err, ErrSEP38QuoteExpired)
 	}
 }
 
@@ -111,4 +115,33 @@ func (r *sep38QuoteRepositoryFake) Consume(_ context.Context, walletAccount, quo
 	consumedAt := now
 	r.quote.ConsumedAt = &consumedAt
 	return nil
+}
+
+func TestSEP38QuoteRequiresContextAndDeliveryMethod(t *testing.T) {
+	now := time.Date(2026, 9, 22, 12, 0, 0, 0, time.UTC)
+	service, err := NewSep38QuoteUsecase(Sep38QuoteDependencies{
+		Prices: sep38PriceReaderFake{market: MarketPrice{IDRPerXLM: "2500", ObservedAt: now}},
+		Quotes: &sep38QuoteRepositoryFake{},
+	}, Sep38QuoteConfig{
+		QuotePolicy: QuotePolicy{TTL: time.Minute, MaxAge: 2 * time.Minute},
+		MinIDR:      10_000, MaxIDR: 10_000_000,
+		Now: func() time.Time { return now }, NewID: func() (string, error) { return "quote-id", nil },
+	})
+	if err != nil {
+		t.Fatalf("NewSep38QuoteUsecase() error = %v", err)
+	}
+	base := Sep38QuoteRequest{SellAsset: Sep38IDRAsset, BuyAsset: Sep38XLMAsset, SellAmount: "100000", SellDeliveryMethod: "xendit"}
+	for name, mutate := range map[string]func(*Sep38QuoteRequest){
+		"missing context": func(r *Sep38QuoteRequest) { r.Context = "" },
+		"bad context":     func(r *Sep38QuoteRequest) { r.Context = "sep99" },
+		"missing method":  func(r *Sep38QuoteRequest) { r.SellDeliveryMethod = "" },
+		"bad method":      func(r *Sep38QuoteRequest) { r.SellDeliveryMethod = "cash" },
+	} {
+		request := base
+		request.Context = "sep24"
+		mutate(&request)
+		if _, err := service.Create(context.Background(), SEP10Principal{Account: "GACCOUNT"}, request); !errors.Is(err, ErrInvalidSEP38Request) {
+			t.Errorf("%s error = %v, want invalid request", name, err)
+		}
+	}
 }

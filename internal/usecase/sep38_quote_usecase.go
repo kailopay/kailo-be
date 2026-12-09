@@ -25,6 +25,35 @@ type Sep38QuoteRequest struct {
 	BuyAmount          string
 	SellDeliveryMethod string
 	BuyDeliveryMethod  string
+	Context            string
+}
+
+// SEP-38 delivery methods advertised by /info. A quote must name a method when
+// an asset has more than one valid option; silence is not a default.
+var (
+	Sep38IDRSellDeliveryMethods = []string{"xendit", "qris", "bri_va"}
+	Sep38IDRBuyDeliveryMethods  = []string{"sandbox_bank_transfer"}
+)
+
+func ValidSEP38Context(value string) bool {
+	switch strings.TrimSpace(value) {
+	case "sep6", "sep24", "sep31":
+		return true
+	}
+	return false
+}
+
+func ValidSEP38DeliveryMethod(asset, method string) bool {
+	method = strings.TrimSpace(method)
+	switch asset {
+	case Sep38IDRAsset:
+		for _, allowed := range append(append([]string{}, Sep38IDRSellDeliveryMethods...), Sep38IDRBuyDeliveryMethods...) {
+			if method == allowed {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type Sep38QuoteView struct {
@@ -90,10 +119,22 @@ func (s *Sep38QuoteUsecase) Create(ctx context.Context, principal SEP10Principal
 	request.BuyAmount = strings.TrimSpace(request.BuyAmount)
 	request.SellDeliveryMethod = strings.TrimSpace(request.SellDeliveryMethod)
 	request.BuyDeliveryMethod = strings.TrimSpace(request.BuyDeliveryMethod)
+	request.Context = strings.TrimSpace(request.Context)
 	assetID := Sep38AssetIdentifier(s.config.AssetIssuer)
 	if !validSEP38PairFor(request.SellAsset, request.BuyAsset, assetID) ||
-		(request.SellAmount == "") == (request.BuyAmount == "") {
+		(request.SellAmount == "") == (request.BuyAmount == "") || !ValidSEP38Context(request.Context) {
 		return Sep38QuoteView{}, ErrInvalidSEP38Request
+	}
+	if request.SellAsset == Sep38IDRAsset {
+		if request.SellDeliveryMethod == "" || !ValidSEP38DeliveryMethod(Sep38IDRAsset, request.SellDeliveryMethod) ||
+			request.BuyDeliveryMethod != "" {
+			return Sep38QuoteView{}, ErrInvalidSEP38Request
+		}
+	} else {
+		if request.BuyDeliveryMethod == "" || !ValidSEP38DeliveryMethod(Sep38IDRAsset, request.BuyDeliveryMethod) ||
+			request.SellDeliveryMethod != "" {
+			return Sep38QuoteView{}, ErrInvalidSEP38Request
+		}
 	}
 	market, err := s.dependencies.Prices.LatestXLMIDR(ctx)
 	if err != nil {
@@ -176,9 +217,8 @@ func (s *Sep38QuoteUsecase) Get(ctx context.Context, principal SEP10Principal, q
 	if err != nil {
 		return Sep38QuoteView{}, err
 	}
-	if !s.config.Now().UTC().Before(row.ExpiresAt.UTC()) {
-		return Sep38QuoteView{}, ErrSEP38QuoteExpired
-	}
+	// Expired quotes remain retrievable; only consuming one for an order is
+	// rejected. This lets wallets refresh a stale quote without losing history.
 	if row.ConsumedAt != nil {
 		return Sep38QuoteView{}, ErrSEP38QuoteConsumed
 	}
