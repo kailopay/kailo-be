@@ -237,6 +237,47 @@ func (r *OnrampRepository) RecordCallbackReceipt(ctx context.Context, receipt us
 	return existing.ProcessedAt != nil, nil
 }
 
+func (r *OnrampRepository) ListCheckoutUnknown(ctx context.Context, limit int) ([]usecase.CheckoutReconcileCandidate, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	var orders []entity.OrderRecord
+	if err := r.db.WithContext(ctx).
+		Where("failure_code = ? AND status = ?", "checkout_unknown", entity.OrderStatusCreated).
+		Order("created_at ASC").Limit(limit).Find(&orders).Error; err != nil {
+		return nil, fmt.Errorf("listing checkout_unknown orders: %w", err)
+	}
+	candidates := make([]usecase.CheckoutReconcileCandidate, 0, len(orders))
+	for _, order := range orders {
+		candidate := usecase.CheckoutReconcileCandidate{OrderID: order.ID}
+		var checkout entity.PaymentCheckout
+		if err := r.db.WithContext(ctx).Where("order_id = ? AND provider = ?", order.ID, "xendit").First(&checkout).Error; err == nil {
+			candidate.ProviderCheckoutID = checkout.ProviderCheckoutID
+			if checkout.ProviderPaymentRequestID != nil {
+				candidate.ProviderPaymentRequestID = *checkout.ProviderPaymentRequestID
+			}
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, fmt.Errorf("loading checkout for reconciliation: %w", err)
+		}
+		candidates = append(candidates, candidate)
+	}
+	return candidates, nil
+}
+
+// ExpectedPaymentForOrder rebuilds payment expectations from the order alone,
+// which is what an unknown checkout outcome has: no checkout row exists.
+func (r *OnrampRepository) ExpectedPaymentForOrder(ctx context.Context, orderID string) (usecase.ExpectedPayment, error) {
+	var order entity.OrderRecord
+	if err := r.db.WithContext(ctx).Where("id = ?", orderID).First(&order).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return usecase.ExpectedPayment{}, usecase.ErrOrderNotFound
+		}
+		return usecase.ExpectedPayment{}, fmt.Errorf("finding reconciliation order: %w", err)
+	}
+	return usecase.ExpectedPayment{OrderID: order.ID, Amount: entity.IDR(order.FiatAmountMinor),
+		Currency: order.Currency, AssetAmount: entity.Stroops(order.AssetAmountStroops)}, nil
+}
+
 func (r *OnrampRepository) ExpectedPayment(ctx context.Context, providerID string) (usecase.ExpectedPayment, error) {
 	var checkout entity.PaymentCheckout
 	if err := r.db.WithContext(ctx).Where("provider = ? AND (provider_checkout_id = ? OR provider_payment_request_id = ?)", "xendit", providerID, providerID).First(&checkout).Error; err != nil {

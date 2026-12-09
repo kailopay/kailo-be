@@ -31,6 +31,14 @@ var (
 	ErrCheckoutUnknown       = errors.New("checkout outcome is unknown")
 )
 
+// CheckoutReconcileCandidate is an order whose provider outcome is unknown.
+// Provider IDs are populated only when a checkout row survived the failure.
+type CheckoutReconcileCandidate struct {
+	OrderID                  string
+	ProviderCheckoutID       string
+	ProviderPaymentRequestID string
+}
+
 // CheckoutUnknownError identifies an order whose provider outcome must be
 // reconciled before the client retries. It unwraps to ErrCheckoutUnknown so
 // callers can keep the stable error classification.

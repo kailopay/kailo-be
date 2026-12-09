@@ -15,6 +15,8 @@ import (
 
 	mail "github.com/febry3/kailopay-be/internal/adapter/mail"
 	stellaradapter "github.com/febry3/kailopay-be/internal/adapter/stellar"
+	"github.com/febry3/kailopay-be/internal/adapter/xendit"
+	"github.com/febry3/kailopay-be/internal/entity"
 	"github.com/febry3/kailopay-be/internal/platform"
 	"github.com/febry3/kailopay-be/internal/repository"
 	"github.com/febry3/kailopay-be/internal/usecase"
@@ -114,6 +116,19 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("creating deposit signer client: %w", err)
 	}
 
+	onrampRepository := repository.NewOnrampRepository(db, cfg.Week1.Stellar.TreasuryAccount, usecase.StellarTestnetNetwork,
+		entity.Stroops(cfg.Week1.Stellar.OperatingBufferStroops))
+	xenditClient, err := xendit.New(xendit.Config{BaseURL: cfg.Week1.Xendit.BaseURL, SecretKey: cfg.Week1.Xendit.SecretKey,
+		CallbackToken: cfg.Week1.Xendit.CallbackToken, APIVersion: cfg.Week1.Xendit.APIVersion,
+		QRISChannel: cfg.Week1.Xendit.QRISChannel, VAChannel: cfg.Week1.Xendit.VAChannel,
+		HTTPClient: &http.Client{Timeout: cfg.Week1.Xendit.Timeout}})
+	if err != nil {
+		return fmt.Errorf("creating Xendit client: %w", err)
+	}
+	checkoutReconciler, err := usecase.NewCheckoutReconciliationUsecase(onrampRepository, xenditClient, usecase.CheckoutReconciliationConfig{BatchSize: 20})
+	if err != nil {
+		return fmt.Errorf("creating checkout reconciler: %w", err)
+	}
 	settlementStore := repository.NewSettlementRepository(db, cfg.Week1.Worker.MaxAttempts)
 	settlementService, err := usecase.NewSettlementUsecase(settlementStore, network, usecase.SettlementConfig{
 		LeaseDuration: cfg.Week1.Worker.LeaseDuration, RetryDelay: cfg.Week1.Worker.RetryDelay, Now: time.Now})
@@ -244,6 +259,11 @@ func run(ctx context.Context) error {
 				logger.InfoContext(ctx, "verified off-ramp deposits", slog.Int("matched", matched))
 			}
 			lastScan = scanAt
+		}
+		if resolved, reconcileErr := checkoutReconciler.RunOnce(ctx); reconcileErr != nil && ctx.Err() == nil {
+			logger.ErrorContext(ctx, "reconciling unknown checkouts failed", slog.Any("error", reconcileErr))
+		} else if resolved > 0 {
+			logger.InfoContext(ctx, "reconciled unknown checkouts", slog.Int("resolved", resolved))
 		}
 		workDone := false
 		if processed, emailErr := runEmail(); emailErr != nil && ctx.Err() == nil {

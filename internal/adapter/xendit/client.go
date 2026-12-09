@@ -122,6 +122,59 @@ func (c *Client) VerifyCallback(raw []byte, token string) (usecase.Callback, err
 	}
 }
 
+// FindPaymentSessionByReference recovers a hosted payment session after an
+// unknown checkout outcome, when the provider created the session but KailoPay
+// never stored its identifier. The order ID is the provider reference_id.
+func (c *Client) FindPaymentSessionByReference(ctx context.Context, referenceID string) (usecase.PaymentState, error) {
+	referenceID = strings.TrimSpace(referenceID)
+	if referenceID == "" {
+		return usecase.PaymentState{}, usecase.ErrOrderNotFound
+	}
+	endpoint := *c.baseURL
+	endpoint.Path = strings.TrimRight(endpoint.Path, "/") + "/sessions"
+	query := endpoint.Query()
+	query.Set("reference_id", referenceID)
+	endpoint.RawQuery = query.Encode()
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return usecase.PaymentState{}, fmt.Errorf("creating Xendit session lookup: %w", err)
+	}
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("api-version", c.apiVersion)
+	request.SetBasicAuth(c.secretKey, "")
+	response, err := c.httpClient.Do(request)
+	if err != nil {
+		return usecase.PaymentState{}, fmt.Errorf("looking up Xendit sessions: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return usecase.PaymentState{}, fmt.Errorf("Xendit session lookup status %d", response.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
+	if err != nil || int64(len(body)) > maxResponseBytes {
+		return usecase.PaymentState{}, errors.New("reading Xendit session lookup response")
+	}
+	var payload struct {
+		Data []paymentSession `json:"data"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.UseNumber()
+	if err := decoder.Decode(&payload); err != nil {
+		return usecase.PaymentState{}, errors.New("decoding Xendit session lookup response")
+	}
+	for _, session := range payload.Data {
+		if session.ReferenceID == referenceID {
+			amount, amountErr := providerAmount(session.Amount)
+			if amountErr != nil {
+				return usecase.PaymentState{}, amountErr
+			}
+			return usecase.PaymentState{ProviderID: session.PaymentSessionID, ReferenceID: session.ReferenceID, Status: session.Status,
+				Currency: session.Currency, Amount: entity.IDR(amount)}, nil
+		}
+	}
+	return usecase.PaymentState{}, usecase.ErrOrderNotFound
+}
+
 func (c *Client) GetPaymentState(ctx context.Context, checkoutID string) (usecase.PaymentState, error) {
 	if strings.HasPrefix(checkoutID, "ps-") {
 		return c.getPaymentSession(ctx, checkoutID)
