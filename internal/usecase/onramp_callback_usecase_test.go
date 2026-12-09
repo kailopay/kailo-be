@@ -94,3 +94,27 @@ func TestCompletedPaymentSessionCreatesOneSettlementIntent(t *testing.T) {
 		t.Fatalf("confirmed = %d, want 1", store.confirmed)
 	}
 }
+
+type sessionCaptureGatewayFake struct{}
+
+func (sessionCaptureGatewayFake) VerifyCallback([]byte, string) (Callback, error) {
+	return Callback{EventID: "py-ps-1", EventType: "payment.capture", CheckoutID: "ps-1"}, nil
+}
+
+func (sessionCaptureGatewayFake) GetPaymentState(context.Context, string) (PaymentState, error) {
+	return PaymentState{ProviderID: "ps-1", ReferenceID: "order-1", Status: "COMPLETED", Currency: "IDR", Amount: 100_000}, nil
+}
+
+func TestPaymentCaptureForPaymentSessionReconciles(t *testing.T) {
+	store := &hostedCallbackStoreFake{}
+	service, err := NewOnrampCallbackUsecase(sessionCaptureGatewayFake{}, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Process(context.Background(), []byte(`{"event":"payment.capture","data":{"payment_session_id":"ps-1"}}`), "token"); err != nil {
+		t.Fatalf("Process() error = %v", err)
+	}
+	if store.confirmed != 1 {
+		t.Fatalf("confirmed = %d, want 1", store.confirmed)
+	}
+}

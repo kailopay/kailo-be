@@ -82,13 +82,13 @@ func (r *fakeWebhookDeliveryRepository) FinalizeEvent(_ context.Context, outboxI
 	return nil
 }
 
-func TestBuildWebhookSignatureUsesTimestampAndRawPayload(t *testing.T) {
+func TestBuildWebhookSignatureUsesTimestampEventIDAndRawPayload(t *testing.T) {
 	timestamp := time.Unix(1_700_000_000, 0).UTC()
 	payload := []byte(`{"id":"evt_123","type":"order.created"}`)
 	secret := []byte("webhook-secret")
 
 	mac := hmac.New(sha256.New, secret)
-	_, _ = mac.Write([]byte("1700000000."))
+	_, _ = mac.Write([]byte("1700000000.evt_123."))
 	_, _ = mac.Write(payload)
 	want := "v1=" + hex.EncodeToString(mac.Sum(nil))
 
@@ -227,5 +227,38 @@ func TestWebhookSecretBoxAcceptsConfiguredPepperLongerThanAESKey(t *testing.T) {
 	}
 	if got, err := reopenedBox.Unprotect(protected); err != nil || got != "whsec_test" {
 		t.Fatalf("Unprotect() = %q, %v; want original secret", got, err)
+	}
+}
+
+type countingWebhookDNSResolver struct {
+	ips   []net.IP
+	err   error
+	calls int
+}
+
+func (r *countingWebhookDNSResolver) LookupIP(context.Context, string) ([]net.IP, error) {
+	r.calls++
+	return r.ips, r.err
+}
+
+func TestSafeWebhookHTTPClientRejectsMixedPublicThenPrivateDNS(t *testing.T) {
+	resolver := &countingWebhookDNSResolver{ips: []net.IP{net.ParseIP("93.184.216.34"), net.ParseIP("127.0.0.1")}}
+	client := NewSafeWebhookHTTPClient(2*time.Second, resolver)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://example.com/webhook", strings.NewReader(`{"ok":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err == nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		t.Fatal("expected destination validation error")
+	}
+	if !errors.Is(err, ErrInvalidWebhookURL) {
+		t.Fatalf("error = %v, want ErrInvalidWebhookURL", err)
+	}
+	if resolver.calls != 1 {
+		t.Fatalf("DNS lookups = %d, want 1 (resolve once, never re-resolve)", resolver.calls)
 	}
 }

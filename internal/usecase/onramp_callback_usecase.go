@@ -95,9 +95,12 @@ func (s *OnrampCallbackUsecase) Process(ctx context.Context, raw []byte, token s
 	if err != nil {
 		return fmt.Errorf("reconciling payment request: %w", err)
 	}
-	validEvent := callback.EventType == "payment.capture" && actual.Status == "SUCCEEDED"
-	if callback.EventType == "payment_session.completed" && actual.Status == "COMPLETED" {
-		validEvent = true
+	validEvent := false
+	switch callback.EventType {
+	case "payment.capture":
+		validEvent = actual.Status == "SUCCEEDED" || actual.Status == "COMPLETED"
+	case "payment_session.completed":
+		validEvent = actual.Status == "COMPLETED" || actual.Status == "SUCCEEDED"
 	}
 	if !validEvent || actual.ProviderID != expected.ProviderID || actual.ReferenceID != expected.OrderID ||
 		actual.Currency != expected.Currency || actual.Amount != expected.Amount ||

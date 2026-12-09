@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -106,29 +107,29 @@ func (b *WebhookSecretBox) Unprotect(protected []byte) (string, error) {
 }
 
 // BuildWebhookSignature signs the exact bytes sent over the wire. Consumers
-// can verify the hex value using HMAC-SHA256 over "timestamp.payload".
+// verify using HMAC-SHA256 over "timestamp.eventID.payload" so the event
+// identity, timestamp, and raw body are all authenticated.
 func BuildWebhookSignature(eventID string, timestamp time.Time, payload, secret []byte) string {
 	unix := timestamp.UTC().Unix()
 	mac := hmac.New(sha256.New, secret)
-	_ = eventID // The stable event ID is carried in the raw envelope and header.
-	_, _ = mac.Write([]byte(strconv.FormatInt(unix, 10) + "."))
+	_, _ = mac.Write([]byte(strconv.FormatInt(unix, 10) + "." + eventID + "."))
 	_, _ = mac.Write(payload)
 	return "v1=" + hex.EncodeToString(mac.Sum(nil))
 }
 
-// ValidateWebhookDestination resolves the host at delivery time and rejects
-// every private, local, link-local, multicast, unspecified, or reserved
-// address. All resolved answers must be public so a mixed DNS response cannot
-// smuggle a private destination through the policy.
-func ValidateWebhookDestination(ctx context.Context, rawURL string, resolver WebhookDNSResolver) error {
+// ResolveWebhookDestination resolves the host once and rejects every private,
+// local, link-local, multicast, unspecified, reserved, mapped, or metadata
+// address. All returned addresses are validated so callers can dial them
+// without a second DNS lookup.
+func ResolveWebhookDestination(ctx context.Context, rawURL string, resolver WebhookDNSResolver) ([]netip.Addr, string, error) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.Hostname() == "" {
-		return ErrInvalidWebhookURL
+		return nil, "", ErrInvalidWebhookURL
 	}
 	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
 		host == "metadata.google.internal" || strings.HasSuffix(host, ".internal") {
-		return ErrInvalidWebhookURL
+		return nil, "", ErrInvalidWebhookURL
 	}
 	if resolver == nil {
 		resolver = systemWebhookDNSResolver{}
@@ -139,32 +140,78 @@ func ValidateWebhookDestination(ctx context.Context, rawURL string, resolver Web
 	} else {
 		ips, err = resolver.LookupIP(ctx, host)
 		if err != nil {
-			return fmt.Errorf("resolving webhook destination: %w", err)
+			return nil, "", fmt.Errorf("resolving webhook destination: %w", err)
 		}
 	}
 	if len(ips) == 0 {
-		return ErrInvalidWebhookURL
+		return nil, "", ErrInvalidWebhookURL
 	}
+	out := make([]netip.Addr, 0, len(ips))
 	for _, ip := range ips {
-		if isBlockedWebhookIP(ip) {
-			return ErrInvalidWebhookURL
+		addr, ok := netipAddr(ip)
+		if !ok || isBlockedWebhookAddr(addr) {
+			return nil, "", ErrInvalidWebhookURL
 		}
+		out = append(out, addr)
 	}
-	return nil
+	return out, host, nil
 }
 
-func isBlockedWebhookIP(ip net.IP) bool {
-	if ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
+// ValidateWebhookDestination resolves the host at delivery time and rejects
+// every private, local, link-local, multicast, unspecified, or reserved
+// address. All resolved answers must be public so a mixed DNS response cannot
+// smuggle a private destination through the policy.
+func ValidateWebhookDestination(ctx context.Context, rawURL string, resolver WebhookDNSResolver) error {
+	_, _, err := ResolveWebhookDestination(ctx, rawURL, resolver)
+	return err
+}
+
+func netipAddr(ip net.IP) (netip.Addr, bool) {
+	if ip == nil {
+		return netip.Addr{}, false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func isBlockedWebhookAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
 		return true
 	}
-	blocked := []string{
-		"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "198.18.0.0/15",
-		"198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4", "::/128", "fc00::/7",
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() ||
+		addr.Is4In6() {
+		return true
 	}
-	for _, cidr := range blocked {
-		_, network, err := net.ParseCIDR(cidr)
-		if err == nil && network.Contains(ip) {
+	blocked := []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),   // carrier-grade NAT
+		netip.MustParsePrefix("169.254.0.0/16"),  // link-local / metadata
+		netip.MustParsePrefix("192.0.0.0/24"),    // IETF protocol assignments
+		netip.MustParsePrefix("192.0.2.0/24"),    // TEST-NET-1
+		netip.MustParsePrefix("198.18.0.0/15"),   // benchmarking
+		netip.MustParsePrefix("198.51.100.0/24"), // TEST-NET-2
+		netip.MustParsePrefix("203.0.113.0/24"),  // TEST-NET-3
+		netip.MustParsePrefix("224.0.0.0/4"),     // multicast
+		netip.MustParsePrefix("240.0.0.0/4"),     // reserved
+		netip.MustParsePrefix("255.255.255.255/32"),
+		netip.MustParsePrefix("::/128"),
+		netip.MustParsePrefix("::1/128"),
+		netip.MustParsePrefix("64:ff9b::/96"),   // NAT64 well-known
+		netip.MustParsePrefix("64:ff9b:1::/48"), // NAT64 local
+		netip.MustParsePrefix("100::/64"),       // discard
+		netip.MustParsePrefix("2001::/32"),      // TEREDO
+		netip.MustParsePrefix("2001:10::/28"),   // ORCHID
+		netip.MustParsePrefix("2001:db8::/32"),  // documentation
+		netip.MustParsePrefix("fc00::/7"),       // ULA
+		netip.MustParsePrefix("fe80::/10"),      // link-local
+		netip.MustParsePrefix("ff00::/8"),       // multicast
+	}
+	for _, prefix := range blocked {
+		if prefix.Contains(addr) {
 			return true
 		}
 	}
@@ -386,9 +433,9 @@ func ClassifyWebhookDelivery(status int, networkErr error, attempt, maxAttempts 
 	return result
 }
 
-// NewSafeWebhookHTTPClient disables redirects and pins each connection to a
-// freshly resolved public address, preventing a redirect or DNS rebinding from
-// turning a public endpoint into an internal request.
+// NewSafeWebhookHTTPClient disables redirects and environment proxies, resolves
+// the destination once, validates every address, and dials only a validated IP
+// while preserving the original hostname for Host/TLS SNI/cert verification.
 func NewSafeWebhookHTTPClient(timeout time.Duration, resolver WebhookDNSResolver) WebhookHTTPClient {
 	if resolver == nil {
 		resolver = systemWebhookDNSResolver{}
@@ -404,15 +451,11 @@ type safeWebhookHTTPClient struct {
 }
 
 func (c *safeWebhookHTTPClient) Do(request *http.Request) (*http.Response, error) {
-	if err := ValidateWebhookDestination(request.Context(), request.URL.String(), c.resolver); err != nil {
+	ips, _, err := ResolveWebhookDestination(request.Context(), request.URL.String(), c.resolver)
+	if err != nil {
 		return nil, err
 	}
-	host := request.URL.Hostname()
-	ips, err := c.resolver.LookupIP(request.Context(), host)
-	if literal := net.ParseIP(host); literal != nil {
-		ips = []net.IP{literal}
-	}
-	if err != nil || len(ips) == 0 {
+	if len(ips) == 0 {
 		return nil, ErrInvalidWebhookURL
 	}
 	baseTransport, ok := http.DefaultTransport.(*http.Transport)
@@ -420,12 +463,14 @@ func (c *safeWebhookHTTPClient) Do(request *http.Request) (*http.Response, error
 		return nil, errors.New("webhook HTTP transport is not supported")
 	}
 	transport := baseTransport.Clone()
+	transport.Proxy = nil
 	dialer := &net.Dialer{Timeout: c.base.Timeout}
 	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
 		port := request.URL.Port()
 		if port == "" {
 			port = "443"
 		}
+		// Dial only a pre-validated address; never resolve DNS again.
 		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].String(), port))
 	}
 	client := *c.base
