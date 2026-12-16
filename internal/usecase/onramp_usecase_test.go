@@ -258,3 +258,62 @@ func TestCreateRecoversConcurrentIdempotencyReplayAfterReservationRace(t *testin
 		t.Fatalf("Create() = err %v, replay %v, find calls %d", err, replay, store.findCalls)
 	}
 }
+
+type recordingTrustlineFake struct{ calls int }
+
+func (f *recordingTrustlineFake) ValidateCreditAssetTrustline(context.Context, string, string, string) error {
+	f.calls++
+	return nil
+}
+
+func TestCreateNativeDeliverySkipsKXLMDestinationTrustline(t *testing.T) {
+	now := time.Date(2026, 8, 20, 1, 0, 0, 0, time.UTC)
+	store := &createStoreFake{}
+	trustlines := &recordingTrustlineFake{}
+	service, err := NewOnrampUsecase(OnrampDependencies{Repository: store, Prices: priceFake{now: now}, Treasury: treasuryFake{},
+		Gateway: &gatewayFake{}, Destinations: destinationFake{}, Trustlines: trustlines, KYC: &fakeKYCStatusReader{approved: true}}, ServiceConfig{
+		QuotePolicy:       QuotePolicy{TTL: 5 * time.Minute, MaxAge: 2 * time.Minute},
+		MinIDR:            10_000,
+		MaxIDR:            10_000_000,
+		TreasuryAccount:   "G" + string(make([]byte, 55)),
+		ReserveAccount:    "G" + strings.Repeat("B", 55),
+		RedemptionAccount: "G" + strings.Repeat("C", 55),
+		DeliveryAssetCode: NativeXLMAssetCode,
+		NewID:             func() (string, error) { return "order-native-1", nil },
+		Now:               func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewOnrampUsecase() error = %v", err)
+	}
+	if _, _, err := service.Create(context.Background(), Command{
+		Principal: apiOrderPrincipal("client-1", "owner-1"), IdempotencyKey: "idem-native-1", Amount: entity.IDR(100_000),
+		PaymentMethod: PaymentMethodQRIS, Destination: "G" + strings.Repeat("A", 55),
+	}); err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if trustlines.calls != 0 {
+		t.Fatalf("KXLM trustline checks = %d, want 0 in native mode", trustlines.calls)
+	}
+	if store.created.AssetCode != NativeXLMAssetCode || store.created.AssetIssuer != "" {
+		t.Fatalf("created asset = %q/%q, want native XLM without issuer", store.created.AssetCode, store.created.AssetIssuer)
+	}
+	if store.created.RedemptionAccount == "" || store.created.ReserveAccount == "" {
+		t.Fatalf("created delivery accounts = %q/%q", store.created.RedemptionAccount, store.created.ReserveAccount)
+	}
+}
+
+func TestCreateNativeDeliveryRequiresRedemptionAccount(t *testing.T) {
+	_, err := NewOnrampUsecase(OnrampDependencies{Repository: &createStoreFake{}, Prices: priceFake{}, Treasury: treasuryFake{},
+		Gateway: &gatewayFake{}, Destinations: destinationFake{}, KYC: &fakeKYCStatusReader{approved: true}}, ServiceConfig{
+		QuotePolicy:       QuotePolicy{TTL: 5 * time.Minute, MaxAge: 2 * time.Minute},
+		MinIDR:            10_000,
+		MaxIDR:            10_000_000,
+		TreasuryAccount:   "G" + string(make([]byte, 55)),
+		DeliveryAssetCode: NativeXLMAssetCode,
+		NewID:             func() (string, error) { return "order-native-2", nil },
+		Now:               time.Now,
+	})
+	if err == nil {
+		t.Fatal("NewOnrampUsecase() accepted native delivery without a redemption account")
+	}
+}

@@ -19,20 +19,24 @@ const onrampCreateOperation = "onramp.create"
 
 const webhookDeliveryTopic = "webhook.deliver"
 
-// KXLM is issued by the treasury, so reservations cover native-XLM network
-// fees instead of reserving an equal quantity of native XLM as inventory.
-const kxlmIssueFeeReserve entity.Stroops = 10_000
+// Network fee reserve for a single Stellar operation. Native-XLM delivery
+// reserves the delivered amount plus this buffer; KXLM delivery reserves only
+// the buffer because the asset is issued by the treasury.
+const stellarFeeReserve entity.Stroops = 10_000
 
 type OnrampRepository struct {
-	db              *gorm.DB
-	tx              txManager
-	treasuryAccount string
-	network         string
-	operatingBuffer entity.Stroops
+	db                *gorm.DB
+	tx                txManager
+	treasuryAccount   string
+	redemptionAccount string
+	reserveAccount    string
+	network           string
+	operatingBuffer   entity.Stroops
 }
 
-func NewOnrampRepository(db *gorm.DB, treasuryAccount, network string, operatingBuffer entity.Stroops) *OnrampRepository {
-	return &OnrampRepository{db: db, tx: newTxManager(db), treasuryAccount: treasuryAccount, network: network, operatingBuffer: operatingBuffer}
+func NewOnrampRepository(db *gorm.DB, treasuryAccount, redemptionAccount, reserveAccount, network string, operatingBuffer entity.Stroops) *OnrampRepository {
+	return &OnrampRepository{db: db, tx: newTxManager(db), treasuryAccount: treasuryAccount,
+		redemptionAccount: redemptionAccount, reserveAccount: reserveAccount, network: network, operatingBuffer: operatingBuffer}
 }
 
 func (r *OnrampRepository) FindReplay(ctx context.Context, principal usecase.OrderPrincipal, keyHash, requestHash string) (usecase.OrderView, bool, error) {
@@ -80,8 +84,51 @@ func (r *OnrampRepository) ReserveAndCreate(ctx context.Context, record usecase.
 		if err != nil {
 			return err
 		}
+		if err := seedReserveLedger(tx, treasury, record.CreatedAt); err != nil {
+			return err
+		}
+		position, err := reservePositionFor(tx, treasury.ID)
+		if err != nil {
+			return err
+		}
+		assetCode := strings.TrimSpace(record.AssetCode)
+		if assetCode == "" {
+			assetCode = usecase.KXLMAssetCode
+		}
+		assetIssuer := strings.TrimSpace(record.AssetIssuer)
+		reservationAmount := stellarFeeReserve
+		requiredReserve := int64(reservationAmount)
+		if assetCode == usecase.NativeXLMAssetCode {
+			reservationAmount = record.Quote.AssetAmount + stellarFeeReserve
+			requiredReserve = int64(reservationAmount)
+			assetIssuer = ""
+		} else {
+			if assetIssuer == "" {
+				assetIssuer = r.treasuryAccount
+			}
+			// KXLM issuance creates a one-for-one redeemable obligation that
+			// must stay covered by the native reserve.
+			requiredReserve += int64(record.Quote.AssetAmount)
+		}
+		redemptionAccount := strings.TrimSpace(record.RedemptionAccount)
+		reserveAccount := strings.TrimSpace(record.ReserveAccount)
+		if assetCode == usecase.NativeXLMAssetCode {
+			if redemptionAccount == "" {
+				redemptionAccount = r.redemptionAccount
+			}
+			if reserveAccount == "" {
+				reserveAccount = r.reserveAccount
+			}
+			if reserveAccount == "" {
+				reserveAccount = r.treasuryAccount
+			}
+		}
 		available := entity.Stroops(treasury.ObservedBalanceStroops - treasury.ReservedStroops - treasury.OperatingBufferStroops)
-		if available < kxlmIssueFeeReserve {
+		if available < reservationAmount {
+			return usecase.ErrInsufficientLiquidity
+		}
+		coverage := position.Balance - position.Pending - position.Outstanding
+		if coverage < requiredReserve {
 			return usecase.ErrInsufficientLiquidity
 		}
 
@@ -89,12 +136,13 @@ func (r *OnrampRepository) ReserveAndCreate(ctx context.Context, record usecase.
 			ID: record.OrderID, ClientID: ownership.ClientID, CreatedByUserID: ownership.CreatedByUserID,
 			RetailSessionID: ownership.RetailSessionID, WalletAccount: strPtrIfNotEmpty(record.WalletAccount), QuoteID: strPtrIfNotEmpty(record.QuoteID),
 			Direction: "onramp", Status: string(entity.OrderStatusCreated), Version: 1,
-			Currency: "IDR", FiatAmountMinor: int64(record.Quote.FiatAmount), AssetCode: usecase.KXLMAssetCode, AssetIssuer: r.treasuryAccount,
+			Currency: "IDR", FiatAmountMinor: int64(record.Quote.FiatAmount), AssetCode: assetCode, AssetIssuer: assetIssuer,
 			Network: r.network, AssetAmount: record.Quote.AssetAmount.String(), AssetAmountStroops: int64(record.Quote.AssetAmount),
 			QuoteProvider: "coinmarketcap", QuoteSourceAt: record.Quote.SourceAt, QuoteRate: record.Quote.Rate,
 			QuoteAdjustedRate: record.Quote.AdjustedRate, QuoteSpreadBPS: record.Quote.SpreadBPS, QuoteExpiresAt: record.Quote.ExpiresAt,
 			PaymentMethod: strPtr(string(record.PaymentMethod)), GatewayProvider: strPtr("xendit"), StellarSource: &r.treasuryAccount,
-			StellarDestination: &record.Destination, CreatedAt: record.CreatedAt, UpdatedAt: record.CreatedAt,
+			StellarDestination: &record.Destination, DeliveryRedemptionAccount: redemptionAccount,
+			DeliveryReserveAccount: reserveAccount, CreatedAt: record.CreatedAt, UpdatedAt: record.CreatedAt,
 		}
 		if record.Memo != "" {
 			order.StellarMemo = &record.Memo
@@ -115,14 +163,29 @@ func (r *OnrampRepository) ReserveAndCreate(ctx context.Context, record usecase.
 			return err
 		}
 		reservation := entity.TreasuryReservation{ID: reservationID, TreasuryID: treasury.ID, OrderID: order.ID,
-			AmountStroops: int64(kxlmIssueFeeReserve), Status: "reserved", ExpiresAt: record.Quote.ExpiresAt,
+			AmountStroops: int64(reservationAmount), Status: "reserved", ExpiresAt: record.Quote.ExpiresAt,
 			CreatedAt: record.CreatedAt, UpdatedAt: record.CreatedAt}
 		if err := tx.Create(&reservation).Error; err != nil {
 			return fmt.Errorf("creating treasury reservation: %w", err)
 		}
 		if err := tx.Model(&entity.TreasuryAccount{}).Where("id = ?", treasury.ID).
-			Update("reserved_stroops", gorm.Expr("reserved_stroops + ?", kxlmIssueFeeReserve)).Error; err != nil {
-			return fmt.Errorf("reserving issuer fee balance: %w", err)
+			Update("reserved_stroops", gorm.Expr("reserved_stroops + ?", reservationAmount)).Error; err != nil {
+			return fmt.Errorf("reserving treasury balance: %w", err)
+		}
+		orderID := order.ID
+		entry := reserveEntry{TreasuryID: treasury.ID, OrderID: &orderID, Reference: "onramp.create:" + order.ID, Now: record.CreatedAt,
+			Metadata: map[string]string{"asset_code": assetCode}}
+		if assetCode == usecase.NativeXLMAssetCode {
+			entry.EntryType = entity.ReserveEntryPendingDelivery
+			entry.Amount = int64(reservationAmount)
+			entry.Metadata["reservation_stroops"] = fmt.Sprintf("%d", reservationAmount)
+		} else {
+			entry.EntryType = entity.ReserveEntryObligation
+			entry.Amount = int64(record.Quote.AssetAmount)
+			entry.Metadata["reservation_stroops"] = fmt.Sprintf("%d", reservationAmount)
+		}
+		if err := appendReserveEntry(tx, entry); err != nil {
+			return err
 		}
 		if err := appendOrderEvent(tx, order.ID, 1, "order.created", "", string(entity.OrderStatusCreated), record.CreatedAt); err != nil {
 			return err
@@ -347,6 +410,7 @@ func (r *OnrampRepository) ConfirmPaymentAndEnqueue(ctx context.Context, confirm
 		intentID := "stellar-onramp-" + order.ID
 		stellar := entity.StellarTransaction{ID: intentRowID, OrderID: order.ID, IntentID: intentID, Purpose: "transfer", Network: order.Network,
 			AssetCode: order.AssetCode, AssetIssuer: order.AssetIssuer, Amount: order.AssetAmount, Source: order.StellarSource, Destination: order.StellarDestination,
+			RedemptionAccount: strPtrIfNotEmpty(order.DeliveryRedemptionAccount), ReserveAccount: strPtrIfNotEmpty(order.DeliveryReserveAccount),
 			Memo: order.StellarMemo, Status: "pending", CreatedAt: now, UpdatedAt: now}
 		if err := tx.Create(&stellar).Error; err != nil {
 			return fmt.Errorf("creating settlement intent: %w", err)
@@ -443,8 +507,23 @@ func (r *OnrampRepository) lockTreasury(ctx context.Context, tx *gorm.DB, observ
 		treasury = entity.TreasuryAccount{ID: id, Network: r.network, PublicAccount: r.treasuryAccount,
 			ObservedBalanceStroops: int64(observed), OperatingBufferStroops: int64(r.operatingBuffer), LastReconciledAt: now,
 			CreatedAt: now, UpdatedAt: now}
-		if err := tx.Create(&treasury).Error; err != nil {
-			return entity.TreasuryAccount{}, fmt.Errorf("creating treasury account: %w", err)
+		// Two first deliveries may race to create the treasury row. Let one win
+		// and re-lock the winner instead of failing the whole transaction.
+		result := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&treasury)
+		if result.Error != nil {
+			return entity.TreasuryAccount{}, fmt.Errorf("creating treasury account: %w", result.Error)
+		}
+		if result.RowsAffected == 0 {
+			treasury = entity.TreasuryAccount{}
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("network = ? AND public_account = ?", r.network, r.treasuryAccount).First(&treasury).Error; err != nil {
+				return entity.TreasuryAccount{}, fmt.Errorf("locking concurrently created treasury account: %w", err)
+			}
+			treasury.ObservedBalanceStroops = int64(observed)
+			treasury.LastReconciledAt = now
+			treasury.UpdatedAt = now
+			if err := tx.Save(&treasury).Error; err != nil {
+				return entity.TreasuryAccount{}, fmt.Errorf("reconciling treasury account: %w", err)
+			}
 		}
 		return treasury, nil
 	}
@@ -474,6 +553,9 @@ func (r *OnrampRepository) releaseFailedOrder(ctx context.Context, orderID strin
 			return fmt.Errorf("locking treasury reservation: %w", err)
 		}
 		now := time.Now().UTC()
+		if err := recordReleasedReserve(tx, order, reservation, "checkout:failed:"+order.ID, now); err != nil {
+			return err
+		}
 		if err := tx.Model(&entity.TreasuryReservation{}).Where("id = ?", reservation.ID).
 			Updates(map[string]any{"status": "released", "released_at": now, "updated_at": now}).Error; err != nil {
 			return err

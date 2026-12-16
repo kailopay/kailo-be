@@ -3,14 +3,19 @@
 ## Week 1 implemented profile
 
 The current order slice supports both an API-client principal and a verified
-retail-session principal. Either principal requests an exact quote, reserves
-native-XLM issuer fees for an on-ramp, and receives KXLM only after
-authenticated payment reconciliation. Retail orders are owned by the user and
-the creating session; API orders are owned by the API client. `TreasuryReservation`
-prevents the same wallet inventory from backing multiple checkouts.
-`StellarTransaction` and the transactional outbox preserve one settlement
-intent across retries and unknown network outcomes. Off-ramp orders use the
-same principal and idempotency rules and expose sandbox payout evidence.
+retail-session principal. Either principal requests an exact quote and reserves
+treasury inventory. In the default `native_xlm` delivery mode the buyer receives
+native XLM: settlement atomically issues KXLM to an anchor-owned redemption
+account, claws it back, and pays the quoted XLM from the reserve. In `kxlm`
+delivery mode the buyer receives issued KXLM only after authenticated payment
+reconciliation and must hold a clawback-enabled trustline. Retail orders are
+owned by the user and the creating session; API orders are owned by the API
+client. `TreasuryReservation` prevents the same wallet inventory from backing
+multiple checkouts, and `ReserveLedgerEntry` records every reserve credit,
+debit, pending delivery, and issued obligation. `StellarTransaction` and the
+transactional outbox preserve one settlement intent across retries and unknown
+network outcomes. Off-ramp orders use the same principal and idempotency rules
+and expose sandbox payout evidence.
 
 ## 1. Domain boundaries
 

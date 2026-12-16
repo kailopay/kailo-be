@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -33,6 +34,23 @@ func main() {
 		slog.Error("worker stopped", slog.Any("error", err))
 		os.Exit(1)
 	}
+}
+
+// validateNativeDeliveryReadiness refuses to settle native deliveries against
+// an issuer or redemption account that cannot satisfy the atomic redemption
+// contract. Local and test environments may be offline during development, so
+// the on-chain check is enforced in production.
+func validateNativeDeliveryReadiness(ctx context.Context, cfg platform.Config, network *stellaradapter.Client) error {
+	if !cfg.Week1.Onramp.NativeDelivery() || !strings.EqualFold(cfg.App.Environment, "production") {
+		return nil
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, cfg.Week1.Stellar.Timeout)
+	defer cancel()
+	if err := network.ValidateNativeDeliveryReadiness(checkCtx, cfg.Week1.Stellar.RedemptionAccount,
+		cfg.Week1.Stellar.EffectiveReserveAccount(), cfg.Week1.Stellar.TreasuryAccount); err != nil {
+		return fmt.Errorf("validating native delivery accounts: %w", err)
+	}
+	return nil
 }
 
 func run(ctx context.Context) error {
@@ -92,18 +110,81 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("creating email delivery service: %w", err)
 	}
-	treasurySecret, err := platform.LoadWorkerTreasurySecret()
-	if err != nil {
-		return fmt.Errorf("loading treasury secret: %w", err)
-	}
-	treasurySecondary, err := platform.LoadWorkerTreasurySecondarySecret()
-	if err != nil {
-		return fmt.Errorf("loading treasury secondary secret: %w", err)
-	}
 	httpClient := &http.Client{Timeout: cfg.Week1.Stellar.Timeout}
+	signerMode := strings.ToLower(strings.TrimSpace(cfg.Week1.Stellar.SignerMode))
+	if signerMode == "" {
+		signerMode = platform.SignerModeLocal
+	}
+	var treasurySecondary, reserveSecret, reserveSecondary string
+	signers := make([]stellaradapter.Signer, 0, 4)
+	if signerMode == platform.SignerModeExternal {
+		token, err := platform.LoadWorkerExternalSignerToken()
+		if err != nil {
+			return fmt.Errorf("loading external signer token: %w", err)
+		}
+		signer, err := stellaradapter.NewExternalHTTPSSigner(stellaradapter.ExternalHTTPSignerConfig{
+			URL: cfg.Week1.Stellar.ExternalSignerURL, Token: token, PublicKey: cfg.Week1.Stellar.TreasuryAccount,
+			HTTPClient: httpClient, Timeout: cfg.Week1.Stellar.Timeout,
+		})
+		if err != nil {
+			return fmt.Errorf("creating external issuer signer: %w", err)
+		}
+		signers = append(signers, signer)
+	} else {
+		treasurySecret, err := platform.LoadWorkerTreasurySecret()
+		if err != nil {
+			return fmt.Errorf("loading treasury secret: %w", err)
+		}
+		treasurySecondary, err = platform.LoadWorkerTreasurySecondarySecret()
+		if err != nil {
+			return fmt.Errorf("loading treasury secondary secret: %w", err)
+		}
+		primary, err := stellaradapter.NewLocalSigner(treasurySecret)
+		if err != nil {
+			return fmt.Errorf("creating treasury signer: %w", err)
+		}
+		signers = append(signers, primary)
+		if strings.TrimSpace(treasurySecondary) != "" {
+			secondary, err := stellaradapter.NewLocalSigner(treasurySecondary)
+			if err != nil {
+				return fmt.Errorf("creating treasury secondary signer: %w", err)
+			}
+			signers = append(signers, secondary)
+		}
+	}
+	if cfg.Week1.Onramp.NativeDelivery() {
+		reserveAccount := cfg.Week1.Stellar.EffectiveReserveAccount()
+		if reserveAccount != "" && reserveAccount != cfg.Week1.Stellar.TreasuryAccount {
+			if signerMode == platform.SignerModeExternal {
+				return errors.New("separated reserve account requires a local reserve signer")
+			}
+			reserveSecret, err = platform.LoadWorkerReserveSecret()
+			if err != nil {
+				return fmt.Errorf("loading reserve secret: %w", err)
+			}
+			if strings.TrimSpace(reserveSecret) == "" {
+				return errors.New("separated reserve account requires STELLAR_RESERVE_SECRET")
+			}
+			reserveSecondary, err = platform.LoadWorkerReserveSecondarySecret()
+			if err != nil {
+				return fmt.Errorf("loading reserve secondary secret: %w", err)
+			}
+			reserveSigner, err := stellaradapter.NewLocalSigner(reserveSecret)
+			if err != nil {
+				return fmt.Errorf("creating reserve signer: %w", err)
+			}
+			signers = append(signers, reserveSigner)
+			if strings.TrimSpace(reserveSecondary) != "" {
+				secondary, err := stellaradapter.NewLocalSigner(reserveSecondary)
+				if err != nil {
+					return fmt.Errorf("creating reserve secondary signer: %w", err)
+				}
+				signers = append(signers, secondary)
+			}
+		}
+	}
 	network, err := stellaradapter.New(stellaradapter.Config{HorizonURL: cfg.Week1.Stellar.HorizonURL,
-		NetworkPassphrase: cfg.Week1.Stellar.NetworkPassphrase, TreasurySecret: treasurySecret,
-		SecondarySecret:       treasurySecondary,
+		NetworkPassphrase: cfg.Week1.Stellar.NetworkPassphrase, Signers: signers,
 		ExpectedSignerAddress: cfg.Week1.Stellar.TreasuryAccount,
 		AllowClawback:         cfg.Week1.Stellar.AllowClawback,
 		HTTPClient:            httpClient, TransactionTimeout: cfg.Week1.Worker.SubmissionTimeout,
@@ -122,12 +203,19 @@ func run(ctx context.Context) error {
 	if cfg.Week1.Stellar.RequireMultisig && (treasurySecondary == "" || depositSecondary == "") {
 		return errors.New("multi-signature custody requires treasury and deposit secondary secrets")
 	}
+	if cfg.Week1.Stellar.RequireMultisig && cfg.Week1.Stellar.EffectiveReserveAccount() != cfg.Week1.Stellar.TreasuryAccount && reserveSecondary == "" {
+		return errors.New("multi-signature custody requires a reserve secondary secret for separated reserve accounts")
+	}
 	if cfg.Week1.Stellar.RequireMultisig {
 		loader, loaderErr := stellaradapter.NewHorizonSEP10AccountLoader(cfg.Week1.Stellar.HorizonURL, httpClient)
 		if loaderErr != nil {
 			return fmt.Errorf("creating account policy loader: %w", loaderErr)
 		}
-		for _, account := range []string{cfg.Week1.Stellar.TreasuryAccount, cfg.Week1.Offramp.DepositAccount} {
+		accounts := []string{cfg.Week1.Stellar.TreasuryAccount, cfg.Week1.Offramp.DepositAccount}
+		if reserve := cfg.Week1.Stellar.EffectiveReserveAccount(); reserve != cfg.Week1.Stellar.TreasuryAccount {
+			accounts = append(accounts, reserve)
+		}
+		for _, account := range accounts {
 			if policyErr := stellaradapter.ValidateAccountPolicy(ctx, loader, account, 2, 2); policyErr != nil {
 				return fmt.Errorf("validating Stellar account policy: %w", policyErr)
 			}
@@ -144,8 +232,23 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("creating deposit signer client: %w", err)
 	}
 
-	onrampRepository := repository.NewOnrampRepository(db, cfg.Week1.Stellar.TreasuryAccount, usecase.StellarTestnetNetwork,
-		entity.Stroops(cfg.Week1.Stellar.OperatingBufferStroops))
+	onrampRepository := repository.NewOnrampRepository(db, cfg.Week1.Stellar.TreasuryAccount,
+		cfg.Week1.Stellar.RedemptionAccount, cfg.Week1.Stellar.EffectiveReserveAccount(),
+		usecase.StellarTestnetNetwork, entity.Stroops(cfg.Week1.Stellar.OperatingBufferStroops))
+	reserveService, err := usecase.NewReserveUsecase(repository.NewReserveRepository(db), usecase.StellarTestnetNetwork,
+		cfg.Week1.Stellar.TreasuryAccount, cfg.Week1.Stellar.MinimumReserveStroops,
+		cfg.Week1.Stellar.OperatingBufferStroops, time.Now)
+	if err != nil {
+		return fmt.Errorf("creating reserve service: %w", err)
+	}
+	if cfg.Week1.Onramp.NativeDelivery() && cfg.Week1.Stellar.MinimumReserveStroops > 0 {
+		if err := reserveService.EnsureFloor(ctx); err != nil {
+			return fmt.Errorf("native XLM reserve floor check: %w", err)
+		}
+	}
+	if err := validateNativeDeliveryReadiness(ctx, cfg, network); err != nil {
+		return err
+	}
 	xenditClient, err := xendit.New(xendit.Config{BaseURL: cfg.Week1.Xendit.BaseURL, SecretKey: cfg.Week1.Xendit.SecretKey,
 		CallbackToken: cfg.Week1.Xendit.CallbackToken, APIVersion: cfg.Week1.Xendit.APIVersion,
 		QRISChannel: cfg.Week1.Xendit.QRISChannel, VAChannel: cfg.Week1.Xendit.VAChannel,

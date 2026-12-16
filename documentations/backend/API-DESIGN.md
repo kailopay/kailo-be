@@ -207,22 +207,23 @@ SEP-24 and federation paths follow the applicable Stellar specifications and are
 | `GET` | `/sep24/transactions?limit={n}` | SEP-10 bearer JWT | N/A | List recent wallet-owned SEP-24 transaction mappings |
 | `GET` | `/sep24/transaction?id={transaction_id}` | SEP-10 bearer JWT | N/A | Return current status for an owned mapping |
 | `GET`/`POST` | `/sep24/interactive/{transaction_id}` | Browser token + KailoPay session | N/A | Link the wallet to a retail user and complete the interactive session |
+| `GET` | `/v1/ops/reserve/reconciliation` | Operator bearer token | N/A | Operator-only reserve, pending-delivery, and obligation reconciliation |
 
 Initiation requests use `multipart/form-data` or the JSON equivalent. Deposit
-requires `asset_code=KXLM`, the authenticated wallet account, and positive
-sandbox `amount_minor` IDR units unless a firm `quote_id` is supplied; `memo`
-and `payment_method` are optional. Withdrawal requires `asset_code=KXLM`, exact
+requires the configured delivery asset code (`XLM` in automatic-redemption mode,
+`KXLM` in issued mode), the authenticated wallet account, and positive sandbox
+`amount_minor` IDR units unless a firm `quote_id` is supplied; `memo` and
+`payment_method` are optional. Withdrawal is always `KXLM` and requires an exact
 decimal `amount` unless a firm `quote_id` is supplied. Its non-empty
-`destination_token` is collected by the interactive page as a synthetic
-sandbox reference. `/sep24/info`
-labels deposit limits as `idr_minor` and withdrawal limits as `KXLM`; this keeps
-the sandbox's fiat-denominated quote input explicit. Initiation creates a
-durable session; the existing order use cases run only after the browser links a
-KailoPay retail session and approved Persona KYC is present. `sep24_transactions`
-stores the stable wallet-to-transaction-to-order mapping; polling resolves the
-order through the caller's SEP-10 account and never trusts a client-supplied
-status. An unknown checkout outcome is reported as `pending_external` until
-reconciliation.
+`destination_token` is collected by the interactive page as a synthetic sandbox
+reference. `/sep24/info` advertises the configured deposit asset and always
+advertises KXLM withdrawals; native XLM omits issuer, authorization, and
+clawback fields. Initiation creates a durable session; the existing order use
+cases run only after the browser links a KailoPay retail session and approved
+Persona KYC is present. `sep24_transactions` stores the stable
+wallet-to-transaction-to-order mapping; polling resolves the order through the
+caller's SEP-10 account and never trusts a client-supplied status. An unknown
+checkout outcome is reported as `pending_external` until reconciliation.
 Deposit responses also include the sandbox-specific `payment_link_url` when a
 hosted checkout was created. Withdrawal responses do not include this field.
 `/sep24/deposit` and `/sep24/withdraw` are retained as local compatibility

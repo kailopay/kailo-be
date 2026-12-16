@@ -1,9 +1,38 @@
 # KXLM Stellar testnet setup
 
-This guide provisions the issued KXLM asset required by the backend on
-Stellar testnet. KXLM is a sandbox demonstration asset. It is not native XLM,
-is not redeemable for XLM, and has no real-world value. IDR payout remains
-simulated.
+This guide provisions the issued KXLM asset and the automatic-redemption roles
+required by the backend on Stellar testnet. KXLM is a sandbox demonstration
+asset. It is not native XLM, is not redeemable for XLM, and has no real-world
+value. IDR payout remains simulated.
+
+## Delivery modes
+
+`ONRAMP_DELIVERY_ASSET` selects what a buyer receives after a confirmed payment:
+
+| Mode | Value | Buyer receives | Buyer trustline | Issuance/burn |
+| --- | --- | --- | --- | --- |
+| Native automatic redemption (default) | `native_xlm` | Native XLM | Not required | KXLM is issued to the redemption account and clawed back in the same transaction |
+| Issued delivery | `kxlm` | KXLM | Required, clawback-enabled | KXLM remains in the buyer wallet until a sell clawback |
+
+Native mode requires `STELLAR_REDEMPTION_ACCOUNT` and a funded native-XLM
+reserve. Provision both with `go run ./cmd/bootstrap` before starting the API or
+worker. Account and trustline provisioning is idempotent; only pass
+`-fund-stroops` when you intend to move XLM. The command never prints secret
+values.
+
+```sh
+cd kailo-be
+export STELLAR_TREASURY_SECRET=...        # issuer, worker-only
+export STELLAR_REDEMPTION_SECRET=...      # redemption account, bootstrap-only
+export STELLAR_RESERVE_SECRET=...         # only when the reserve differs from the issuer
+go run ./cmd/bootstrap -fund-stroops 500000000
+```
+
+When the reserve account equals the issuer, `-fund-stroops` records the credit
+against the reserve ledger without moving XLM (the issuer already holds it).
+With a separated reserve, the command also pays the amount from the issuer.
+
+Every step is Stellar testnet only. No real IDR moves.
 
 ## 1. Configure the issuer account
 

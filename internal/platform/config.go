@@ -25,6 +25,13 @@ type Config struct {
 	Email         EmailConfig
 	ObjectStorage ObjectStorageConfig
 	Week1         Week1Config
+	Ops           OpsConfig
+}
+
+// OpsConfig protects operator-only surfaces such as reserve reconciliation.
+// An empty token disables those routes outside local development.
+type OpsConfig struct {
+	Token string
 }
 
 type AppConfig struct {
@@ -305,17 +312,24 @@ func Load() (Config, error) {
 				Timeout:       v.GetDuration("xendit.timeout"),
 			},
 			Stellar: StellarConfig{
-				HorizonURL:             strings.TrimRight(v.GetString("stellar.horizon_url"), "/"),
-				NetworkPassphrase:      v.GetString("stellar.network_passphrase"),
-				TreasuryAccount:        v.GetString("stellar.treasury_account"),
-				OperatingBufferStroops: v.GetInt64("stellar.operating_buffer_stroops"),
-				MaxBaseFee:             v.GetInt64("stellar.max_base_fee"),
-				AllowClawback:          v.GetBool("stellar.allow_clawback"),
-				RequireMultisig:        v.GetBool("stellar.require_multisig"),
-				AssetAuthRequired:      v.GetBool("stellar.asset_auth_required"),
-				AssetAuthRevocable:     v.GetBool("stellar.asset_auth_revocable"),
-				AssetClawbackEnabled:   v.GetBool("stellar.asset_clawback_enabled"),
-				Timeout:                v.GetDuration("stellar.timeout"),
+				HorizonURL:              strings.TrimRight(v.GetString("stellar.horizon_url"), "/"),
+				NetworkPassphrase:       v.GetString("stellar.network_passphrase"),
+				TreasuryAccount:         v.GetString("stellar.treasury_account"),
+				ReserveAccount:          strings.TrimSpace(v.GetString("stellar.reserve_account")),
+				FeeAccount:              strings.TrimSpace(v.GetString("stellar.fee_account")),
+				RedemptionAccount:       strings.TrimSpace(v.GetString("stellar.redemption_account")),
+				MinimumReserveStroops:   v.GetInt64("stellar.minimum_reserve_stroops"),
+				OperatingBufferStroops:  v.GetInt64("stellar.operating_buffer_stroops"),
+				MaxBaseFee:              v.GetInt64("stellar.max_base_fee"),
+				AllowClawback:           v.GetBool("stellar.allow_clawback"),
+				RequireMultisig:         v.GetBool("stellar.require_multisig"),
+				RequireSignerSeparation: v.GetBool("stellar.require_signer_separation"),
+				SignerMode:              strings.ToLower(strings.TrimSpace(v.GetString("stellar.signer_mode"))),
+				ExternalSignerURL:       strings.TrimRight(strings.TrimSpace(v.GetString("stellar.external_signer_url")), "/"),
+				AssetAuthRequired:       v.GetBool("stellar.asset_auth_required"),
+				AssetAuthRevocable:      v.GetBool("stellar.asset_auth_revocable"),
+				AssetClawbackEnabled:    v.GetBool("stellar.asset_clawback_enabled"),
+				Timeout:                 v.GetDuration("stellar.timeout"),
 			},
 			Worker: WorkerConfig{
 				PollInterval:      v.GetDuration("worker.poll_interval"),
@@ -326,6 +340,16 @@ func Load() (Config, error) {
 				MaxAttempts:       v.GetInt("worker.max_attempts"),
 			},
 		},
+		Ops: OpsConfig{Token: strings.TrimSpace(v.GetString("ops.token"))},
+	}
+	if cfg.Week1.Stellar.ReserveAccount == "" {
+		cfg.Week1.Stellar.ReserveAccount = cfg.Week1.Stellar.TreasuryAccount
+	}
+	if cfg.Week1.Stellar.FeeAccount == "" {
+		cfg.Week1.Stellar.FeeAccount = cfg.Week1.Stellar.TreasuryAccount
+	}
+	if cfg.Week1.Stellar.SignerMode == "" {
+		cfg.Week1.Stellar.SignerMode = SignerModeLocal
 	}
 	normalizedOrigins, err := normalizeAllowedOrigins(cfg.HTTP.AllowedOrigins, cfg.App.Environment)
 	if err != nil {
@@ -370,6 +394,31 @@ func LoadWorkerDepositSecret() (string, error) {
 // used when the account has a multi-signature threshold.
 func LoadWorkerTreasurySecondarySecret() (string, error) {
 	return workerSecret("stellar.treasury_secondary_secret")
+}
+
+// LoadWorkerReserveSecret returns the signing key for a reserve account that is
+// separated from the issuer. Callers must require it only when the configured
+// reserve differs from the issuer.
+func LoadWorkerReserveSecret() (string, error) {
+	return workerSecret("stellar.reserve_secret")
+}
+
+// LoadWorkerReserveSecondarySecret returns the optional second reserve signer.
+func LoadWorkerReserveSecondarySecret() (string, error) {
+	return workerSecret("stellar.reserve_secondary_secret")
+}
+
+// LoadWorkerRedemptionSecret returns the signing key for the anchor-owned
+// redemption account. It is used only by the bootstrap command to create and
+// authorize that account's KXLM trustline, never by the settlement worker.
+func LoadWorkerRedemptionSecret() (string, error) {
+	return workerSecret("stellar.redemption_secret")
+}
+
+// LoadWorkerExternalSignerToken returns the bearer token used to call an
+// external signer. The token is worker-only and never enters shared config.
+func LoadWorkerExternalSignerToken() (string, error) {
+	return workerSecret("stellar.external_signer_token")
 }
 
 // LoadWorkerDepositSecondarySecret returns the optional second deposit signer.
@@ -467,8 +516,14 @@ func (c Config) Validate() error {
 	if err := c.ObjectStorage.Validate(c.App.Environment); err != nil {
 		return err
 	}
-	if err := c.Week1.Validate(); err != nil {
+	if err := c.Week1.Validate(c.App.Environment); err != nil {
 		return err
+	}
+	if token := strings.TrimSpace(c.Ops.Token); token != "" && len(token) < 32 {
+		return errors.New("ops API token must be at least 32 bytes")
+	}
+	if strings.EqualFold(c.App.Environment, "production") && strings.TrimSpace(c.Ops.Token) == "" {
+		return errors.New("ops API token is required in production")
 	}
 	if c.Anchor.TestAutoApproveKYC &&
 		(c.App.Environment != "test" || c.Week1.Stellar.NetworkPassphrase != StellarTestnetPassphrase) {
@@ -796,6 +851,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("onramp.quote_spread_bps", 0)
 	v.SetDefault("onramp.min_idr", int64(10_000))
 	v.SetDefault("onramp.max_idr", int64(10_000_000))
+	v.SetDefault("onramp.delivery_asset", "native_xlm")
 	v.SetDefault("coinmarketcap.base_url", "https://pro-api.coinmarketcap.com")
 	v.SetDefault("coinmarketcap.timeout", 5*time.Second)
 	v.SetDefault("xendit.base_url", "https://api.xendit.co")
@@ -806,13 +862,17 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("stellar.horizon_url", "https://horizon-testnet.stellar.org")
 	v.SetDefault("stellar.network_passphrase", StellarTestnetPassphrase)
 	v.SetDefault("stellar.operating_buffer_stroops", int64(10_000_000))
+	v.SetDefault("stellar.minimum_reserve_stroops", int64(0))
 	v.SetDefault("stellar.max_base_fee", int64(1_000))
 	v.SetDefault("stellar.allow_clawback", true)
 	v.SetDefault("stellar.require_multisig", false)
+	v.SetDefault("stellar.require_signer_separation", false)
+	v.SetDefault("stellar.signer_mode", SignerModeLocal)
 	v.SetDefault("stellar.asset_auth_required", true)
 	v.SetDefault("stellar.asset_auth_revocable", true)
 	v.SetDefault("stellar.asset_clawback_enabled", true)
 	v.SetDefault("stellar.timeout", 10*time.Second)
+	v.SetDefault("ops.token", "")
 	v.SetDefault("worker.poll_interval", time.Second)
 	v.SetDefault("worker.lease_duration", 30*time.Second)
 	v.SetDefault("worker.retry_delay", 5*time.Second)
@@ -896,9 +956,11 @@ func environmentBindings() map[string]string {
 		"offramp.deposit_expiry":                   "OFFRAMP_DEPOSIT_EXPIRY",
 		"offramp.payout_mode":                      "OFFRAMP_PAYOUT_MODE",
 		"offramp.deposit_secret":                   "OFFRAMP_DEPOSIT_SECRET",
+		"offramp.deposit_secondary_secret":         "OFFRAMP_DEPOSIT_SECONDARY_SECRET",
 		"onramp.quote_ttl":                         "QUOTE_TTL",
 		"onramp.quote_max_age":                     "QUOTE_MAX_AGE",
 		"onramp.quote_spread_bps":                  "QUOTE_SPREAD_BPS",
+		"onramp.delivery_asset":                    "ONRAMP_DELIVERY_ASSET",
 		"onramp.min_idr":                           "ORDER_MIN_IDR",
 		"onramp.max_idr":                           "ORDER_MAX_IDR",
 		"coinmarketcap.base_url":                   "COINMARKETCAP_BASE_URL",
@@ -916,15 +978,26 @@ func environmentBindings() map[string]string {
 		"stellar.treasury_account":                 "STELLAR_TREASURY_ACCOUNT",
 		"stellar.treasury_secret":                  "STELLAR_TREASURY_SECRET",
 		"stellar.treasury_secondary_secret":        "STELLAR_TREASURY_SECONDARY_SECRET",
-		"offramp.deposit_secondary_secret":         "OFFRAMP_DEPOSIT_SECONDARY_SECRET",
+		"stellar.reserve_account":                  "STELLAR_RESERVE_ACCOUNT",
+		"stellar.reserve_secret":                   "STELLAR_RESERVE_SECRET",
+		"stellar.reserve_secondary_secret":         "STELLAR_RESERVE_SECONDARY_SECRET",
+		"stellar.fee_account":                      "STELLAR_FEE_ACCOUNT",
+		"stellar.redemption_account":               "STELLAR_REDEMPTION_ACCOUNT",
+		"stellar.redemption_secret":                "STELLAR_REDEMPTION_SECRET",
+		"stellar.minimum_reserve_stroops":          "STELLAR_MINIMUM_RESERVE_STROOPS",
 		"stellar.operating_buffer_stroops":         "STELLAR_OPERATING_BUFFER_STROOPS",
 		"stellar.max_base_fee":                     "STELLAR_MAX_BASE_FEE",
 		"stellar.allow_clawback":                   "STELLAR_ALLOW_CLAWBACK",
 		"stellar.require_multisig":                 "STELLAR_REQUIRE_MULTISIG",
+		"stellar.require_signer_separation":        "STELLAR_REQUIRE_SIGNER_SEPARATION",
+		"stellar.signer_mode":                      "STELLAR_SIGNER_MODE",
+		"stellar.external_signer_url":              "STELLAR_EXTERNAL_SIGNER_URL",
+		"stellar.external_signer_token":            "STELLAR_EXTERNAL_SIGNER_TOKEN",
 		"stellar.asset_auth_required":              "ASSET_AUTH_REQUIRED",
 		"stellar.asset_auth_revocable":             "ASSET_AUTH_REVOCABLE",
 		"stellar.asset_clawback_enabled":           "ASSET_CLAWBACK_ENABLED",
 		"stellar.timeout":                          "STELLAR_TIMEOUT",
+		"ops.token":                                "OPS_API_TOKEN",
 		"worker.poll_interval":                     "WORKER_POLL_INTERVAL",
 		"worker.lease_duration":                    "WORKER_LEASE_DURATION",
 		"worker.retry_delay":                       "WORKER_RETRY_DELAY",

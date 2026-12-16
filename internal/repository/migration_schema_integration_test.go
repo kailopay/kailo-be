@@ -83,6 +83,55 @@ func TestMigratedSchemaAcceptsKXLMEndToEnd(t *testing.T) {
 	assertCheckAllowsKXLM(t, store, "orders", "orders_asset_code_check")
 	assertCheckAllowsKXLM(t, store, "stellar_transactions", "stellar_transactions_asset_code_check")
 	assertCheckAllowsKXLM(t, store, "order_financials", "order_financials_asset_code_check")
+
+	// Automatic-redemption schema: delivery-role columns and the append-only
+	// reserve ledger are defined by migrations, not GORM.
+	for _, column := range []struct{ table, name string }{
+		{"orders", "delivery_redemption_account"},
+		{"orders", "delivery_reserve_account"},
+		{"stellar_transactions", "redemption_account"},
+		{"stellar_transactions", "reserve_account"},
+	} {
+		if !columnExists(t, store, column.table, column.name) {
+			t.Fatalf("column %s.%s is missing from the migrated schema", column.table, column.name)
+		}
+	}
+	if !tableExists(t, store, "reserve_ledger_entries") {
+		t.Fatal("reserve_ledger_entries table is missing from the migrated schema")
+	}
+	assertCheckAllowsEntryType(t, store)
+}
+
+func columnExists(t *testing.T, store *integrationStore, table, column string) bool {
+	t.Helper()
+	var count int64
+	if err := store.db.Raw(`SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ? AND column_name = ?`, table, column).Scan(&count).Error; err != nil {
+		t.Fatalf("checking column %s.%s: %v", table, column, err)
+	}
+	return count > 0
+}
+
+func tableExists(t *testing.T, store *integrationStore, table string) bool {
+	t.Helper()
+	var count int64
+	if err := store.db.Raw(`SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ?`, table).Scan(&count).Error; err != nil {
+		t.Fatalf("checking table %s: %v", table, err)
+	}
+	return count > 0
+}
+
+func assertCheckAllowsEntryType(t *testing.T, store *integrationStore) {
+	t.Helper()
+	var def string
+	err := store.db.Raw(`SELECT pg_get_constraintdef(c.oid) FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid WHERE t.relname = 'reserve_ledger_entries' AND c.conname = 'reserve_ledger_entries_entry_type_check'`).Scan(&def).Error
+	if err != nil || def == "" {
+		t.Fatalf("reserve ledger entry-type constraint missing: %v", err)
+	}
+	for _, entryType := range []string{"credit", "debit", "pending_delivery", "pending_release", "obligation", "obligation_release", "adjustment"} {
+		if !strings.Contains(def, entryType) {
+			t.Fatalf("reserve ledger constraint %q missing %q", def, entryType)
+		}
+	}
 }
 
 func assertCheckAllowsKXLM(t *testing.T, store *integrationStore, table, constraint string) {

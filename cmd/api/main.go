@@ -48,6 +48,15 @@ func ensureAvatarBucket(ctx context.Context, store avatarBucketStore, environmen
 	return nil
 }
 
+// deliveryAssetIssuer returns the SEP-38 issuer for the delivered asset. Native
+// XLM has no issuer; KXLM uses the configured treasury issuer.
+func deliveryAssetIssuer(cfg platform.Config) string {
+	if cfg.Week1.Onramp.NativeDelivery() {
+		return ""
+	}
+	return cfg.Week1.Stellar.TreasuryAccount
+}
+
 func main() {
 	if err := run(context.Background()); err != nil {
 		slog.Error("api stopped", slog.Any("error", err))
@@ -216,17 +225,29 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("creating Stellar balance reader: %w", err)
 	}
+	if cfg.Week1.Onramp.NativeDelivery() && strings.EqualFold(cfg.App.Environment, "production") {
+		readinessCtx, cancel := context.WithTimeout(ctx, cfg.Week1.Stellar.Timeout)
+		err = treasuryReader.ValidateNativeDeliveryReadiness(readinessCtx, cfg.Week1.Stellar.RedemptionAccount,
+			cfg.Week1.Stellar.EffectiveReserveAccount(), cfg.Week1.Stellar.TreasuryAccount)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("validating native delivery accounts: %w", err)
+		}
+	}
 	orderKYC := usecase.KYCStatusReader(kycService)
 	if cfg.Anchor.TestAutoApproveKYC {
 		orderKYC = usecase.TestAutoApproveKYCStatusReader{Delegate: kycService}
 	}
-	onrampRepository := repository.NewOnrampRepository(db, cfg.Week1.Stellar.TreasuryAccount, usecase.StellarTestnetNetwork,
-		entity.Stroops(cfg.Week1.Stellar.OperatingBufferStroops))
+	onrampRepository := repository.NewOnrampRepository(db, cfg.Week1.Stellar.TreasuryAccount,
+		cfg.Week1.Stellar.RedemptionAccount, cfg.Week1.Stellar.EffectiveReserveAccount(),
+		usecase.StellarTestnetNetwork, entity.Stroops(cfg.Week1.Stellar.OperatingBufferStroops))
 	onrampService, err := usecase.NewOnrampUsecase(usecase.OnrampDependencies{Repository: onrampRepository, Prices: priceClient,
 		Treasury: treasuryReader, Gateway: paymentClient, Destinations: treasuryReader, Trustlines: treasuryReader, KYC: orderKYC}, usecase.ServiceConfig{
 		QuotePolicy: quotePolicy, MinIDR: entity.IDR(cfg.Week1.Onramp.MinIDR),
 		MaxIDR: entity.IDR(cfg.Week1.Onramp.MaxIDR), TreasuryAccount: cfg.Week1.Stellar.TreasuryAccount,
-		NewID: platform.NewID, Now: time.Now,
+		ReserveAccount: cfg.Week1.Stellar.EffectiveReserveAccount(), RedemptionAccount: cfg.Week1.Stellar.RedemptionAccount,
+		DeliveryAssetCode: cfg.Week1.Onramp.DeliveryAssetCode(),
+		NewID:             platform.NewID, Now: time.Now,
 	})
 	if err != nil {
 		return fmt.Errorf("creating onramp service: %w", err)
@@ -256,7 +277,7 @@ func run(ctx context.Context) error {
 		QuotePolicy: quotePolicy,
 		MinIDR:      entity.IDR(cfg.Week1.Onramp.MinIDR),
 		MaxIDR:      entity.IDR(cfg.Week1.Onramp.MaxIDR),
-		AssetIssuer: cfg.Week1.Stellar.TreasuryAccount,
+		AssetIssuer: deliveryAssetIssuer(cfg),
 		Now:         time.Now,
 	})
 	if err != nil {
@@ -273,6 +294,7 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("creating SEP-24 service: %w", err)
 	}
+	sep24Service.ConfigureDeliveryAsset(cfg.Week1.Onramp.DeliveryAssetCode())
 	publicBaseURL := strings.TrimRight(cfg.Anchor.BaseURL, "/")
 	anchorURL, err := url.Parse(publicBaseURL)
 	if err != nil {
@@ -336,7 +358,7 @@ func run(ctx context.Context) error {
 		QuotePolicy: quotePolicy,
 		MinIDR:      entity.IDR(cfg.Week1.Onramp.MinIDR),
 		MaxIDR:      entity.IDR(cfg.Week1.Onramp.MaxIDR),
-		AssetIssuer: cfg.Week1.Stellar.TreasuryAccount,
+		AssetIssuer: deliveryAssetIssuer(cfg),
 		Now:         time.Now,
 		NewID:       platform.NewID,
 	})
@@ -347,6 +369,8 @@ func run(ctx context.Context) error {
 	sep24Config := httpapi.Sep24Config{
 		DepositAccount:        cfg.Week1.Offramp.DepositAccount,
 		AssetIssuer:           cfg.Week1.Stellar.TreasuryAccount,
+		DeliveryAssetCode:     cfg.Week1.Onramp.DeliveryAssetCode(),
+		DeliveryAssetIssuer:   deliveryAssetIssuer(cfg),
 		NetworkPassphrase:     cfg.Week1.Stellar.NetworkPassphrase,
 		TransferServerURL:     publicBaseURL + "/sep24",
 		QuoteServerURL:        publicBaseURL + "/sep38",
@@ -371,6 +395,7 @@ func run(ctx context.Context) error {
 		Environment:        cfg.App.Environment,
 		Network:            usecase.StellarTestnetNetwork,
 		AssetIssuer:        cfg.Week1.Stellar.TreasuryAccount,
+		DeliveryAssetCode:  cfg.Week1.Onramp.DeliveryAssetCode(),
 		TestAutoApproveKYC: cfg.Anchor.TestAutoApproveKYC,
 		Now:                time.Now,
 		NewID:              platform.NewID,
@@ -402,9 +427,22 @@ func run(ctx context.Context) error {
 		return fmt.Errorf("creating developer dashboard service: %w", err)
 	}
 	developerDashboardHandler := httpapi.NewDeveloperDashboardHandler(developerDashboardService, appLogger)
+	reserveRepository := repository.NewReserveRepository(db)
+	reserveService, err := usecase.NewReserveUsecase(reserveRepository, usecase.StellarTestnetNetwork,
+		cfg.Week1.Stellar.TreasuryAccount, cfg.Week1.Stellar.MinimumReserveStroops,
+		cfg.Week1.Stellar.OperatingBufferStroops, time.Now)
+	if err != nil {
+		return fmt.Errorf("creating reserve service: %w", err)
+	}
+	if cfg.Week1.Onramp.NativeDelivery() && cfg.Week1.Stellar.MinimumReserveStroops > 0 {
+		if err := reserveService.EnsureFloor(ctx); err != nil {
+			return fmt.Errorf("native XLM reserve floor check: %w", err)
+		}
+	}
+	opsHandler := httpapi.NewOpsHandler(reserveService, appLogger)
 	callbackHandler := httpapi.NewXenditCallbackHandler(callbackService, appLogger)
 	orderPrincipalMiddleware := middleware.RequireOrderPrincipal(apiKeyService, authService, cfg.Auth.CookieName, cfg.HTTP.AllowedOrigins)
-	router, err := httpapi.NewRouter(appLogger, health, authHandler, sessionMiddleware,
+	routerOptions := []httpapi.RouterOption{
 		httpapi.WithAPIKeys(apiKeyHandler), httpapi.WithKYC(kycHandler),
 		httpapi.WithDeveloperMode(apiKeyService),
 		httpapi.WithOnramp(onrampHandler, orderPrincipalMiddleware),
@@ -415,7 +453,12 @@ func run(ctx context.Context) error {
 		httpapi.WithSep24(sep24Handler, orderPrincipalMiddleware),
 		httpapi.WithSep24Interactive(sep24Handler, middleware.RequireSEP10(sep10Service)),
 		httpapi.WithWebhooks(webhookHandler), httpapi.WithDeveloperDashboard(developerDashboardHandler),
-		httpapi.WithDeveloperWallet(developerWalletHandler), httpapi.WithXenditCallback(callbackHandler))
+		httpapi.WithDeveloperWallet(developerWalletHandler), httpapi.WithXenditCallback(callbackHandler),
+	}
+	if cfg.Ops.Token != "" {
+		routerOptions = append(routerOptions, httpapi.WithOps(opsHandler, middleware.RequireOperatorToken(cfg.Ops.Token)))
+	}
+	router, err := httpapi.NewRouter(appLogger, health, authHandler, sessionMiddleware, routerOptions...)
 	if err != nil {
 		return fmt.Errorf("creating http router: %w", err)
 	}

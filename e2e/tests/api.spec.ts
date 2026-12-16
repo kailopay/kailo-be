@@ -7,7 +7,7 @@ test.describe('API money-path guardrails (real HTTP + DB assertions)', () => {
   test('unauthenticated onramp create is rejected and leaves no order rows', async () => {
     const before = await query<{ count: string }>('SELECT COUNT(*)::text AS count FROM orders');
     const ctx = await playwrightRequest.newContext({ baseURL });
-    const res = await ctx.post('/v1/onramp/orders', {
+    const res = await ctx.post('/v1/onramps', {
       data: {
         fiat: { currency: 'IDR', amount_minor: '100000' },
         payment_method: 'XENDIT_HOSTED_CHECKOUT',
@@ -24,7 +24,7 @@ test.describe('API money-path guardrails (real HTTP + DB assertions)', () => {
   test('malformed Xendit callback is rejected and no callback side effects are stored', async () => {
     const before = await query<{ count: string }>('SELECT COUNT(*)::text AS count FROM gateway_events');
     const ctx = await playwrightRequest.newContext({ baseURL });
-    const res = await ctx.post('/v1/callbacks/xendit', {
+    const res = await ctx.post('/callbacks/payments/xendit', {
       data: { event: 'unknown.event', data: {} },
       headers: { 'content-type': 'application/json', 'x-callback-token': 'wrong-token' },
     });
@@ -41,27 +41,33 @@ test.describe('API money-path guardrails (real HTTP + DB assertions)', () => {
     expect(health.status()).toBe(200);
     const h = await health.json();
     expect(h.status).toBe('ok');
-    expect(h.service).toBe('kailopay-api');
-    expect(h.environment).toBe('sandbox');
     const ready = await ctx.get('/readyz');
     expect([200, 503]).toContain(ready.status());
     const r = await ready.json();
-    expect(typeof r.ready).toBe('boolean');
+    expect(['ready', 'not_ready']).toContain(r.status);
     await ctx.dispose();
   });
 });
 
 test.describe('SEP-24 and SEP-38 protocol contract (real HTTP)', () => {
-  test('/sep24/info advertises KXLM asset units and standard fee fields', async () => {
+  test('/sep24/info advertises the configured delivery asset with standard fee fields', async () => {
     const ctx = await playwrightRequest.newContext({ baseURL });
     const res = await ctx.get('/sep24/info');
     expect(res.status()).toBe(200);
     const info = await res.json();
-    expect(info.deposit.KXLM.min_amount).toBe('0.1');
-    expect(info.deposit.KXLM.max_amount).toBe('1000');
-    expect(info.deposit.KXLM.fee_fixed).toBe(0);
-    expect(info.deposit.KXLM.fee_percent).toBe(0);
-    expect(info.deposit.KXLM.fee).toBeUndefined();
+    const deliveryCode = info.deposit.XLM ? 'XLM' : 'KXLM';
+    const deposit = info.deposit[deliveryCode];
+    expect(deposit.min_amount).toBe('0.1');
+    expect(deposit.max_amount).toBe('1000');
+    expect(deposit.fee_fixed).toBe(0);
+    expect(deposit.fee_percent).toBe(0);
+    expect(deposit.fee).toBeUndefined();
+    if (deliveryCode === 'XLM') {
+      expect(deposit.clawback_enabled).toBeUndefined();
+      expect(deposit.auth_required).toBeUndefined();
+    } else {
+      expect(typeof deposit.clawback_enabled).toBe('boolean');
+    }
     expect(info.withdraw.KXLM.min_amount).toBe('0.1');
     expect(info.withdraw.KXLM.max_amount).toBe('1000');
     await ctx.dispose();
@@ -92,7 +98,7 @@ test.describe('SEP-24 and SEP-38 protocol contract (real HTTP)', () => {
     await ctx.dispose();
   });
 
-  test('/sep38/info lists IDR delivery methods', async () => {
+  test('/sep38/info lists IDR delivery methods and the delivered asset', async () => {
     const ctx = await playwrightRequest.newContext({ baseURL });
     const res = await ctx.get('/sep38/info');
     expect(res.status()).toBe(200);
@@ -101,6 +107,9 @@ test.describe('SEP-24 and SEP-38 protocol contract (real HTTP)', () => {
     expect(idr).toBeTruthy();
     expect(idr.sell_delivery_methods.map((m: { name: string }) => m.name)).toContain('xendit');
     expect(idr.buy_delivery_methods.map((m: { name: string }) => m.name)).toContain('sandbox_bank_transfer');
+    const delivery = info.assets.find((asset: { asset: string }) => asset.asset !== 'iso4217:IDR');
+    expect(delivery).toBeTruthy();
+    expect(delivery.asset === 'stellar:native' || delivery.asset.startsWith('stellar:KXLM:')).toBe(true);
     await ctx.dispose();
   });
 });

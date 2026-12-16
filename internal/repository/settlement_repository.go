@@ -152,6 +152,12 @@ func (r *SettlementRepository) LoadIntent(ctx context.Context, intentID string) 
 	if row.Destination != nil {
 		transfer.Destination = *row.Destination
 	}
+	if row.RedemptionAccount != nil {
+		transfer.RedemptionAccount = *row.RedemptionAccount
+	}
+	if row.ReserveAccount != nil {
+		transfer.ReserveAccount = *row.ReserveAccount
+	}
 	if row.Memo != nil {
 		transfer.Memo = *row.Memo
 	}
@@ -199,7 +205,14 @@ func (r *SettlementRepository) Confirm(ctx context.Context, intentID, hash strin
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("order_id = ?", stellar.OrderID).First(&reservation).Error; err != nil {
 			return err
 		}
+		var order entity.OrderRecord
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", stellar.OrderID).First(&order).Error; err != nil {
+			return err
+		}
 		if reservation.Status == "reserved" {
+			if err := recordConfirmedReserve(tx, order, reservation, intentID, now); err != nil {
+				return err
+			}
 			if err := tx.Model(&entity.TreasuryReservation{}).Where("id = ?", reservation.ID).Updates(map[string]any{
 				"status": "consumed", "consumed_at": now, "updated_at": now,
 			}).Error; err != nil {
@@ -209,10 +222,6 @@ func (r *SettlementRepository) Confirm(ctx context.Context, intentID, hash strin
 				Update("reserved_stroops", gorm.Expr("reserved_stroops - ?", reservation.AmountStroops)).Error; err != nil {
 				return err
 			}
-		}
-		var order entity.OrderRecord
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", stellar.OrderID).First(&order).Error; err != nil {
-			return err
 		}
 		if order.Status != string(entity.OrderStatusStellarProcessing) {
 			return entity.ErrInvalidOrderState
@@ -266,6 +275,9 @@ func (r *SettlementRepository) FailPermanent(ctx context.Context, intentID, safe
 			return fmt.Errorf("locking treasury reservation: %w", resErr)
 		}
 		if resErr == nil && reservation.Status == "reserved" {
+			if err := recordReleasedReserve(tx, order, reservation, "settlement:failed:"+intentID, now); err != nil {
+				return err
+			}
 			if err := tx.Model(&entity.TreasuryReservation{}).Where("id = ? AND status = ?", reservation.ID, "reserved").Updates(map[string]any{
 				"status": "released", "released_at": now, "updated_at": now,
 			}).Error; err != nil {
@@ -378,6 +390,9 @@ func (r *SettlementRepository) ReleaseExpiredReservations(ctx context.Context, n
 			}
 			if order.FailureCode != nil && *order.FailureCode == "checkout_unknown" {
 				continue
+			}
+			if err := recordReleasedReserve(tx, order, reservation, "reservation:expired:"+reservation.ID, now); err != nil {
+				return err
 			}
 			if err := tx.Model(&entity.TreasuryReservation{}).Where("id = ?", reservation.ID).
 				Updates(map[string]any{"status": "released", "released_at": now, "updated_at": now}).Error; err != nil {

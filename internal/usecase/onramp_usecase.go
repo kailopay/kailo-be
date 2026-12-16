@@ -94,12 +94,16 @@ type OnrampDependencies struct {
 }
 
 type ServiceConfig struct {
-	QuotePolicy     QuotePolicy
-	MinIDR          entity.IDR
-	MaxIDR          entity.IDR
-	TreasuryAccount string
-	NewID           func() (string, error)
-	Now             func() time.Time
+	QuotePolicy         QuotePolicy
+	MinIDR              entity.IDR
+	MaxIDR              entity.IDR
+	TreasuryAccount     string
+	ReserveAccount      string
+	RedemptionAccount   string
+	DeliveryAssetCode   string
+	DeliveryAssetIssuer string
+	NewID               func() (string, error)
+	Now                 func() time.Time
 }
 
 type Command struct {
@@ -125,6 +129,10 @@ type CreateRecord struct {
 	Memo               string
 	Quote              Quote
 	CreatedAt          time.Time
+	AssetCode          string
+	AssetIssuer        string
+	RedemptionAccount  string
+	ReserveAccount     string
 }
 
 type CheckoutInput struct {
@@ -199,6 +207,34 @@ func NewOnrampUsecase(dependencies OnrampDependencies, config ServiceConfig) (*O
 		config.MinIDR <= 0 || config.MaxIDR < config.MinIDR {
 		return nil, errors.New("valid onramp dependencies and configuration are required")
 	}
+	config.DeliveryAssetCode = strings.ToLower(strings.TrimSpace(config.DeliveryAssetCode))
+	config.DeliveryAssetIssuer = strings.TrimSpace(config.DeliveryAssetIssuer)
+	switch config.DeliveryAssetCode {
+	case "":
+		config.DeliveryAssetCode = KXLMAssetCode
+	case "native_xlm", "xlm":
+		config.DeliveryAssetCode = NativeXLMAssetCode
+	case "kxlm":
+		config.DeliveryAssetCode = KXLMAssetCode
+	default:
+		return nil, errors.New("unsupported onramp delivery asset")
+	}
+	switch config.DeliveryAssetCode {
+	case NativeXLMAssetCode:
+		config.DeliveryAssetIssuer = ""
+		if strings.TrimSpace(config.RedemptionAccount) == "" {
+			return nil, errors.New("redemption account is required for native XLM delivery")
+		}
+		if strings.TrimSpace(config.ReserveAccount) == "" {
+			config.ReserveAccount = config.TreasuryAccount
+		}
+	case KXLMAssetCode:
+		if config.DeliveryAssetIssuer == "" {
+			config.DeliveryAssetIssuer = config.TreasuryAccount
+		}
+		config.ReserveAccount = ""
+		config.RedemptionAccount = ""
+	}
 	return &OnrampUsecase{dependencies: dependencies, config: config}, nil
 }
 
@@ -218,7 +254,7 @@ func (s *OnrampUsecase) Create(ctx context.Context, command Command) (OrderView,
 	if err := s.dependencies.Destinations.ValidateDestination(command.Destination); err != nil {
 		return OrderView{}, false, ErrInvalidDestination
 	}
-	if s.dependencies.Trustlines != nil {
+	if s.config.DeliveryAssetCode == KXLMAssetCode && s.dependencies.Trustlines != nil {
 		if err := s.dependencies.Trustlines.ValidateCreditAssetTrustline(ctx, command.Destination, KXLMAssetCode, s.config.TreasuryAccount); err != nil {
 			return OrderView{}, false, ErrInvalidDestination
 		}
@@ -261,7 +297,9 @@ func (s *OnrampUsecase) Create(ctx context.Context, command Command) (OrderView,
 	}
 	record := CreateRecord{OrderID: orderID, Principal: command.Principal, WalletAccount: strings.TrimSpace(command.WalletAccount), QuoteID: strings.TrimSpace(command.QuoteID), IdempotencyKeyHash: idempotencyHash,
 		RequestHash: requestHash, PaymentMethod: command.PaymentMethod, Destination: command.Destination,
-		Memo: command.Memo, Quote: quote, CreatedAt: now}
+		Memo: command.Memo, Quote: quote, CreatedAt: now,
+		AssetCode: s.config.DeliveryAssetCode, AssetIssuer: s.config.DeliveryAssetIssuer,
+		RedemptionAccount: s.config.RedemptionAccount, ReserveAccount: s.config.ReserveAccount}
 	if err := s.dependencies.Repository.ReserveAndCreate(ctx, record, observedBalance); err != nil {
 		if replayed, found, replayErr := s.dependencies.Repository.FindReplay(ctx, command.Principal, idempotencyHash, requestHash); replayErr == nil && found {
 			return replayed, true, replayError(replayed)

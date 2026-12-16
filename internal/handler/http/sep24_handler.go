@@ -24,6 +24,8 @@ import (
 type Sep24Config struct {
 	DepositAccount        string
 	AssetIssuer           string
+	DeliveryAssetCode     string
+	DeliveryAssetIssuer   string
 	NetworkPassphrase     string
 	TransferServerURL     string
 	QuoteServerURL        string
@@ -100,14 +102,29 @@ FEDERATION_SERVER = "%s"
 WEB_AUTH_ENDPOINT = "%s"
 SIGNING_KEY = "%s"
 DOCUMENTATION = "https://github.com/febry3/kailopay-be"
-[[CURRENCIES]]
-code = "%s"
-issuer = "%s"
+%s`, h.config.NetworkPassphrase, h.config.DepositAccount, h.config.AssetIssuer,
+		h.config.TransferServerURL, h.config.QuoteServerURL, h.config.FederationURL,
+		h.config.WebAuthEndpoint, h.config.SigningKey, h.stellarTomlCurrencies())
+}
+
+func (h *Sep24Handler) stellarTomlCurrencies() string {
+	var builder strings.Builder
+	if h.config.DeliveryAssetCode == usecase.NativeXLMAssetCode {
+		builder.WriteString(`[[CURRENCIES]]
+code = "XLM"
+status = "test"
+desc = "Native XLM delivered through automatic KXLM issuance and clawback on Stellar testnet; sandbox only."
+`)
+	}
+	builder.WriteString(`[[CURRENCIES]]
+code = "KXLM"
+issuer = "`)
+	builder.WriteString(h.config.AssetIssuer)
+	builder.WriteString(`"
 status = "test"
 desc = "KailoPay testnet sandbox asset; not native XLM, not redeemable for XLM, and has no real-world value."
-`, h.config.NetworkPassphrase, h.config.DepositAccount, h.config.AssetIssuer,
-		h.config.TransferServerURL, h.config.QuoteServerURL, h.config.FederationURL,
-		h.config.WebAuthEndpoint, h.config.SigningKey, usecase.KXLMAssetCode, h.config.AssetIssuer)
+`)
+	return builder.String()
 }
 
 // Federation resolves synthetic demo names to the deposit account with the
@@ -134,18 +151,34 @@ const (
 
 // Info returns the static SEP-24 info payload.
 func (h *Sep24Handler) Info(c *gin.Context) {
+	deliveryCode := strings.TrimSpace(h.config.DeliveryAssetCode)
+	if deliveryCode == "" {
+		deliveryCode = usecase.KXLMAssetCode
+	}
+	deliveryIssuer := strings.TrimSpace(h.config.DeliveryAssetIssuer)
+	if deliveryCode == usecase.NativeXLMAssetCode {
+		deliveryIssuer = ""
+	}
+	depositInfo := gin.H{
+		"enabled": true, "min_amount": sep24DepositMinAsset,
+		"max_amount": sep24DepositMaxAsset,
+		"fee_fixed":  0, "fee_percent": 0,
+	}
+	// Native XLM has no issuer, authorization, or clawback trustline. Only the
+	// issued KXLM asset can disclose those properties.
+	if deliveryCode != usecase.NativeXLMAssetCode {
+		depositInfo["issuer"] = deliveryIssuer
+		depositInfo["auth_required"] = h.config.AssetAuthRequired
+		depositInfo["auth_revocable"] = h.config.AssetAuthRevocable
+		depositInfo["clawback_enabled"] = h.config.AssetClawbackEnabled
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"deposit": gin.H{usecase.KXLMAssetCode: gin.H{
-			"enabled": true, "min_amount": sep24DepositMinAsset,
-			"max_amount": sep24DepositMaxAsset,
-			"fee_fixed":  0, "fee_percent": 0,
-			"auth_required": h.config.AssetAuthRequired, "auth_revocable": h.config.AssetAuthRevocable,
-			"clawback_enabled": h.config.AssetClawbackEnabled,
-		}},
+		"deposit": gin.H{deliveryCode: depositInfo},
 		"withdraw": gin.H{usecase.KXLMAssetCode: gin.H{
 			"enabled": true, "min_amount": sep24WithdrawMinAsset,
 			"max_amount": sep24WithdrawMaxAsset,
 			"fee_fixed":  0, "fee_percent": 0,
+			"issuer": h.config.AssetIssuer,
 		}},
 	})
 }
@@ -166,7 +199,7 @@ func (h *Sep24Handler) Deposit(c *gin.Context) {
 		h.writeError(c, "starting SEP-24 deposit", usecase.ErrSEP24InvalidRequest)
 		return
 	}
-	if !h.assetIssuerMatches(c) {
+	if !h.assetIssuerMatches(c, usecase.Sep24KindDeposit) {
 		h.writeError(c, "starting SEP-24 deposit", usecase.ErrSEP24InvalidRequest)
 		return
 	}
@@ -197,7 +230,7 @@ func (h *Sep24Handler) Withdraw(c *gin.Context) {
 		writeAuthError(c, http.StatusUnauthorized)
 		return
 	}
-	if !h.assetIssuerMatches(c) {
+	if !h.assetIssuerMatches(c, usecase.Sep24KindWithdraw) {
 		h.writeError(c, "starting SEP-24 withdrawal", usecase.ErrSEP24InvalidRequest)
 		return
 	}
@@ -764,6 +797,10 @@ func (h *Sep24Handler) publicTransaction(view usecase.Sep24TransactionView) gin.
 	if view.Kind == usecase.Sep24KindDeposit {
 		transaction["amount_in"] = strconv.FormatInt(int64(view.Order.FiatAmountMinor), 10)
 		transaction["amount_out"] = view.Order.AssetAmount.String()
+		transaction["amount_out_asset"] = view.Order.AssetCode
+		if view.Order.AssetIssuer != "" {
+			transaction["amount_out_asset_issuer"] = view.Order.AssetIssuer
+		}
 	}
 	transaction["amount_fee"] = "0"
 	transaction["refunded"] = false
@@ -782,7 +819,13 @@ func (h *Sep24Handler) publicTransaction(view usecase.Sep24TransactionView) gin.
 		transaction["payment_link_url"] = paymentLinkURL
 	}
 	if view.Order.StellarTransactionHash != "" {
-		transaction["stellar_retirement_transaction_id"] = view.Order.StellarTransactionHash
+		if view.Kind == usecase.Sep24KindWithdraw {
+			transaction["stellar_retirement_transaction_id"] = view.Order.StellarTransactionHash
+		} else {
+			// A deposit settlement hash proves the buyer payment; it is never a
+			// retirement or internal redemption operation.
+			transaction["stellar_transaction_id"] = view.Order.StellarTransactionHash
+		}
 	}
 	if view.Order.DepositTransactionHash != "" {
 		transaction["stellar_transaction_id"] = view.Order.DepositTransactionHash
@@ -792,6 +835,10 @@ func (h *Sep24Handler) publicTransaction(view usecase.Sep24TransactionView) gin.
 		transaction["withdraw_memo"] = view.Order.StellarMemo
 		transaction["withdraw_memo_type"] = "text"
 		transaction["amount_in"] = view.Order.AssetAmount.String()
+		transaction["amount_in_asset"] = view.Order.AssetCode
+		if view.Order.AssetIssuer != "" {
+			transaction["amount_in_asset_issuer"] = view.Order.AssetIssuer
+		}
 		transaction["amount_out"] = strconv.FormatInt(int64(view.Order.FiatAmountMinor), 10)
 	}
 	return transaction
@@ -902,8 +949,12 @@ func sep24FormValue(c *gin.Context, key string) string {
 	return strings.TrimSpace(c.PostForm(key))
 }
 
-func (h *Sep24Handler) assetIssuerMatches(c *gin.Context) bool {
+func (h *Sep24Handler) assetIssuerMatches(c *gin.Context, kind string) bool {
 	issuer := strings.TrimSpace(sep24FormValue(c, "asset_issuer"))
+	if kind == usecase.Sep24KindDeposit && h.config.DeliveryAssetCode == usecase.NativeXLMAssetCode {
+		// Native XLM has no issuer; an issuer claim is a client error.
+		return issuer == ""
+	}
 	return issuer == "" || issuer == h.config.AssetIssuer
 }
 

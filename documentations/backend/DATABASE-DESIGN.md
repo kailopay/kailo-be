@@ -400,6 +400,44 @@ Index: `(status, expires_at)` backs the worker sweep that expires unpaid
 orders and releases their inventory. Orders held for operator resolution,
 such as an unknown checkout outcome, keep their reservation.
 
+### `reserve_ledger_entries`
+
+Append-only audit ledger for the native-XLM reserve. `amount_stroops` is signed:
+credits, pending deliveries, and obligations are positive; debits and releases
+are negative. Balances are always derived with a SQL sum, never stored on a
+mutable row.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | `uuid` | Primary key |
+| `treasury_id` | `uuid` | FK to `treasury_accounts` |
+| `order_id` | `uuid` | Optional FK to the order that caused the movement |
+| `entry_type` | `text` | `credit`, `debit`, `pending_delivery`, `pending_release`, `obligation`, `obligation_release`, `adjustment` |
+| `amount_stroops` | `bigint` | Signed, non-zero |
+| `reference` | `text` | Stable idempotency/audit reference such as `onramp.create:<order>` |
+| `metadata` | `jsonb` | Safe diagnostic context only |
+| `created_at` | `timestamptz` | UTC |
+
+Derived figures:
+
+- reserve balance = `credit + debit + adjustment`
+- pending deliveries = `pending_delivery + pending_release`
+- outstanding obligations = `obligation + obligation_release`
+
+The first observed treasury balance seeds one `credit`; later on-chain changes
+must be credited explicitly by the bootstrap command or an operator. In native
+mode an order writes `pending_delivery` in the same transaction as the order and
+reservation; confirmation writes `debit` and `pending_release`; failure or expiry
+writes `pending_release`. KXLM issuance writes `obligation`; a confirmed sell
+clawback writes `obligation_release`.
+
+### `orders` delivery columns
+
+`delivery_redemption_account` and `delivery_reserve_account` record the roles
+used for automatic native delivery. They are empty for KXLM delivery and
+historical native orders. `stellar_transactions` stores the same values on the
+settlement intent as `redemption_account` and `reserve_account`.
+
 ### `gateway_events`
 
 Columns include ID, provider, provider event ID or deterministic fingerprint, event type, checkout/order reference, payload hash, signature/authentication result, matching result, received/processed timestamps, processing status, and safe error.

@@ -11,30 +11,90 @@ sequence handling, fees, and recovery. It is the operator companion to
 | SEP-10 challenge signing | `SEP10_SIGNING_SECRET` | API | advertised `SIGNING_KEY` |
 | SEP-10 JWT HMAC | `SEP10_TOKEN_SECRET` (HKDF) | API | n/a |
 | Treasury / KXLM issuer | `STELLAR_TREASURY_SECRET` | worker only | `STELLAR_TREASURY_ACCOUNT` |
+| Native-XLM reserve (optional, may equal issuer) | `STELLAR_RESERVE_SECRET` | worker only | `STELLAR_RESERVE_ACCOUNT` |
+| Automatic-redemption account | `STELLAR_REDEMPTION_SECRET` | bootstrap only | `STELLAR_REDEMPTION_ACCOUNT` |
 | Off-ramp deposit / retirement sink | `OFFRAMP_DEPOSIT_SECRET` | worker only | `OFFRAMP_DEPOSIT_ACCOUNT` |
 | Xendit callbacks | `XENDIT_CALLBACK_TOKEN` | API | n/a |
 
-The API never loads `STELLAR_TREASURY_SECRET` or `OFFRAMP_DEPOSIT_SECRET`. Every
-worker starts `stellar.New` with `ExpectedSignerAddress`; a secret whose derived
-address differs from the configured account aborts startup. Keys are never
-reused across roles.
+The API never loads any Stellar signing secret. Every worker starts
+`stellar.New` with `ExpectedSignerAddress`; a secret whose derived address
+differs from the configured account aborts startup. Keys are never reused across
+roles when `STELLAR_REQUIRE_SIGNER_SEPARATION=true`.
 
-Multi-signature accounts can supply an optional second signer with
-`STELLAR_TREASURY_SECONDARY_SECRET` and `OFFRAMP_DEPOSIT_SECONDARY_SECRET`.
-When `STELLAR_REQUIRE_MULTISIG=true`, the worker refuses to start unless both
-secondary secrets are present and Horizon reports at least two weighted signers
-and a medium threshold of 2 for both operational accounts. Transactions are
-signed with both keys.
+Multi-signature accounts can supply optional second signers with
+`STELLAR_TREASURY_SECONDARY_SECRET`, `STELLAR_RESERVE_SECONDARY_SECRET`, and
+`OFFRAMP_DEPOSIT_SECONDARY_SECRET`. When `STELLAR_REQUIRE_MULTISIG=true`, the
+worker refuses to start unless the required secondary secrets are present and
+Horizon reports at least two weighted signers and a medium threshold of 2 for
+the issuer, reserve, and deposit accounts. Transactions are signed with all
+available keys.
 
 Clawback is gated by `STELLAR_ALLOW_CLAWBACK`. Production refuses to start with
 clawback enabled unless `STELLAR_REQUIRE_MULTISIG=true`. Disable clawback only
-if the off-ramp retirement flow is intentionally unavailable.
+if the off-ramp retirement and native redemption flows are intentionally
+unavailable.
 
-**Known sandbox limitation:** the treasury account is also the KXLM issuer. A
-production deployment should split the issuer (supply) from the treasury
-(working balance) and move both to multi-signer accounts; the code path accepts
-distinct source accounts but the current seed/trustline bootstrap does not
-provision that topology.
+**Signer port.** Settlement signs through the `stellar.Signer` port:
+`LocalSigner` holds an in-process key, and `ExternalHTTPSSigner` exchanges only a
+32-byte transaction hash and a signature with a KMS/HSM or remote signer
+(`STELLAR_SIGNER_MODE=external`, `STELLAR_EXTERNAL_SIGNER_URL`). A separated
+reserve account requires its own signer; production startup fails when the
+required signer is absent.
+
+## Native delivery custody
+
+In `native_xlm` mode the issuer, reserve, and redemption roles form three
+distinct responsibilities:
+
+- **Issuer** (`STELLAR_TREASURY_ACCOUNT`) signs KXLM issuance and clawback.
+- **Reserve** (`STELLAR_RESERVE_ACCOUNT`, default issuer) signs the native XLM
+  payment to the buyer and must be funded above `STELLAR_MINIMUM_RESERVE_STROOPS`.
+- **Redemption** (`STELLAR_REDEMPTION_ACCOUNT`) is anchor-owned, does not sign
+  settlement, and must hold an authorized, clawback-enabled KXLM trustline.
+
+One transaction issues KXLM to redemption, claws it back, then pays native XLM
+from the reserve. The operations are atomic: a failure aborts all three.
+
+Startup refuses to run when:
+- the reserve ledger balance is below the configured floor or cannot cover
+  pending deliveries plus outstanding obligations,
+- a production redemption account is missing, unauthorized, or not
+  clawback-enabled,
+- a required secondary, reserve, or external signer is not configured.
+
+Fund and verify the roles with `go run ./cmd/bootstrap -fund-stroops <n>` and
+inspect `GET /v1/ops/reserve/reconciliation` with `OPS_API_TOKEN`.
+
+### Hot, warm, and cold split
+
+- **Hot:** the issuer and reserve keys used by the settlement worker, holding
+  only the working balance needed for the next settlement window.
+- **Warm:** an operator-controlled reserve account or funding account that can
+  top up the hot reserve with a reviewed transaction.
+- **Cold:** the offline custodian for issuer root keys and recovery signers;
+  never loaded by the API or worker process.
+Rebalance by funding the reserve on Stellar testnet and recording the credit;
+never edit `reserve_ledger_entries` to hide an on-chain movement.
+
+## Rotation and signer loss
+
+1. **Routine rotation:** add the new signer/key with weight 1, verify Horizon
+   reports it, then remove the old signer. Never rotate the issuer and reserve
+   keys in the same transaction.
+2. **Lost reserve signer:** stop the worker, move the reserve balance to a new
+   account with the surviving signer or the issuer, update
+   `STELLAR_RESERVE_ACCOUNT`/`STELLAR_RESERVE_SECRET`, re-run bootstrap, and
+   confirm the reserve reconciliation ledger before restarting.
+3. **Lost issuer signer:** issuance and clawback stop. Do not bypass the issuer;
+   restore from the documented secret custodian or recover via the account's
+   remaining signers. A new issuer changes the KXLM asset identity and therefore
+   the SEP-38 identifiers and trustlines.
+4. **Lost redemption key:** the account does not sign settlement, so delivery
+   continues. Create a replacement redemption account with bootstrap, move any
+   stranded balance with the issuer clawback, then update configuration.
+5. **External signer outage:** submissions become `unknown`; the worker
+   reconciles by persisted hash before retrying. Never rebuild an unknown
+   transaction without reconciling first.
 
 ## Thresholds and multi-signature
 

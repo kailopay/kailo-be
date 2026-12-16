@@ -24,7 +24,7 @@ integration client for the public API, not a second backend runtime.
 
 ## Go implementation notes
 
-- `cmd/api` is the HTTP composition root; `cmd/worker` is the background-process composition root when workers are enabled.
+- `cmd/api` is the HTTP composition root; `cmd/worker` is the background-process composition root when workers are enabled. `cmd/bootstrap` provisions the Stellar testnet redemption account, trustline, and reserve for automatic native-XLM delivery.
 - `internal/usecase` owns application workflows and the narrow interfaces each
   use case consumes. Name capability files explicitly, such as
   `auth_usecase.go`.

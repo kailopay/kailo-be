@@ -38,6 +38,13 @@ type Transfer struct {
 	ClawbackFrom string
 	Amount       entity.Stroops
 	Memo         string
+	// RedemptionAccount is the anchor-owned account used for the native-XLM
+	// delivery flow: issue KXLM to it, claw it back, then pay native XLM to
+	// Destination in the same atomic transaction. Empty for direct deliveries.
+	RedemptionAccount string
+	// ReserveAccount sources the native XLM payment when it differs from the
+	// issuer/source account, requiring a separate signer.
+	ReserveAccount string
 }
 
 type Intent struct {

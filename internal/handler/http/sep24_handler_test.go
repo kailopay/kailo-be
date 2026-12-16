@@ -429,3 +429,58 @@ func TestSEP24DepositRejectsMismatchedAssetIssuer(t *testing.T) {
 		t.Fatal("mismatched issuer reached order creation")
 	}
 }
+
+func TestSEP24InfoAdvertisesNativeXLMInNativeMode(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handler := NewSep24Handler(nil, Sep24Config{
+		DeliveryAssetCode:    "XLM",
+		AssetClawbackEnabled: true,
+	}, nil)
+	router := gin.New()
+	router.GET("/sep24/info", handler.Info)
+
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/sep24/info", nil))
+	if response.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %q", response.Code, response.Body.String())
+	}
+	var payload struct {
+		Deposit  map[string]map[string]any `json:"deposit"`
+		Withdraw map[string]map[string]any `json:"withdraw"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decoding info: %v", err)
+	}
+	xlm, ok := payload.Deposit["XLM"]
+	if !ok {
+		t.Fatalf("deposit assets = %+v, want XLM", payload.Deposit)
+	}
+	if xlm["min_amount"] != "0.1" || xlm["fee_fixed"] != float64(0) {
+		t.Fatalf("XLM info = %+v", xlm)
+	}
+	if _, leaked := xlm["clawback_enabled"]; leaked {
+		t.Fatal("native XLM info must not disclose clawback")
+	}
+	if _, ok := payload.Withdraw["KXLM"]; !ok {
+		t.Fatalf("withdraw assets = %+v, want KXLM off-ramp", payload.Withdraw)
+	}
+}
+
+func TestSEP24NativeProjectionShowsXLMWithoutRedemptionInternals(t *testing.T) {
+	handler := NewSep24Handler(nil, Sep24Config{DeliveryAssetCode: "XLM", TransferServerURL: "https://anchor.example"}, nil)
+	transaction := handler.publicTransaction(usecase.Sep24TransactionView{
+		ID: "deposit-1", Kind: usecase.Sep24KindDeposit, Status: "pending_stellar",
+		Order: usecase.OrderView{AssetCode: "XLM", AssetAmount: 40_000_000, FiatAmountMinor: 100_000},
+	})
+	if transaction["amount_out_asset"] != "XLM" {
+		t.Fatalf("amount_out_asset = %v, want XLM", transaction["amount_out_asset"])
+	}
+	if _, leaked := transaction["amount_out_asset_issuer"]; leaked {
+		t.Fatal("native projection must not expose an issuer")
+	}
+	for key := range transaction {
+		if strings.Contains(key, "redemption") {
+			t.Fatalf("projection leaked internal redemption field %q", key)
+		}
+	}
+}

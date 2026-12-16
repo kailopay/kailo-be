@@ -129,18 +129,28 @@ type Sep24Dependencies struct {
 // workflows. The order workflows remain responsible for KYC, quoting,
 // idempotency, and business validation.
 type Sep24Usecase struct {
-	dependencies Sep24Dependencies
+	dependencies      Sep24Dependencies
+	deliveryAssetCode string
 }
 
 func NewSep24Usecase(dependencies Sep24Dependencies) (*Sep24Usecase, error) {
 	if dependencies.Onramp == nil || dependencies.Offramp == nil || dependencies.Orders == nil || dependencies.Transactions == nil {
 		return nil, errors.New("valid sep-24 dependencies are required")
 	}
-	return &Sep24Usecase{dependencies: dependencies}, nil
+	return &Sep24Usecase{dependencies: dependencies, deliveryAssetCode: KXLMAssetCode}, nil
+}
+
+// ConfigureDeliveryAsset keeps the protocol surface aligned with the operator's
+// configured on-ramp delivery asset. The zero value remains KXLM for existing
+// callers and tests.
+func (s *Sep24Usecase) ConfigureDeliveryAsset(assetCode string) {
+	if code := strings.TrimSpace(assetCode); code != "" {
+		s.deliveryAssetCode = code
+	}
 }
 
 func (s *Sep24Usecase) StartDeposit(ctx context.Context, command Sep24DepositCommand) (Sep24TransactionView, error) {
-	if err := validateSep24Start(command.Principal, command.IdempotencyKey, command.AssetCode); err != nil {
+	if err := validateSep24Start(Sep24KindDeposit, s.deliveryAssetCode, command.Principal, command.IdempotencyKey, command.AssetCode); err != nil {
 		return Sep24TransactionView{}, err
 	}
 	if command.AmountMinor <= 0 || strings.TrimSpace(command.Destination) == "" {
@@ -170,7 +180,7 @@ func (s *Sep24Usecase) StartDeposit(ctx context.Context, command Sep24DepositCom
 }
 
 func (s *Sep24Usecase) StartWithdraw(ctx context.Context, command Sep24WithdrawCommand) (Sep24TransactionView, error) {
-	if err := validateSep24Start(command.Principal, command.IdempotencyKey, command.AssetCode); err != nil {
+	if err := validateSep24Start(Sep24KindWithdraw, s.deliveryAssetCode, command.Principal, command.IdempotencyKey, command.AssetCode); err != nil {
 		return Sep24TransactionView{}, err
 	}
 	if strings.TrimSpace(command.AssetAmount) == "" || strings.TrimSpace(command.DestinationToken) == "" {
@@ -403,12 +413,16 @@ func (s *Sep24Usecase) transactionView(record Sep24TransactionRecord, order Orde
 		StellarTransactionID: record.StellarTransactionID, ExternalTransactionID: record.ExternalTransactionID, Order: order}, nil
 }
 
-func validateSep24Start(principal OrderPrincipal, idempotencyKey, assetCode string) error {
+func validateSep24Start(kind, deliveryAssetCode string, principal OrderPrincipal, idempotencyKey, assetCode string) error {
 	if err := principal.Validate(); err != nil {
 		return ErrSEP24InvalidRequest
 	}
 	idempotencyKey = strings.TrimSpace(idempotencyKey)
-	if idempotencyKey == "" || len(idempotencyKey) > 240 || strings.TrimSpace(assetCode) != KXLMAssetCode {
+	expectedAsset := KXLMAssetCode
+	if kind == Sep24KindDeposit && strings.TrimSpace(deliveryAssetCode) != "" {
+		expectedAsset = strings.TrimSpace(deliveryAssetCode)
+	}
+	if idempotencyKey == "" || len(idempotencyKey) > 240 || strings.TrimSpace(assetCode) != expectedAsset {
 		return ErrSEP24InvalidRequest
 	}
 	return nil

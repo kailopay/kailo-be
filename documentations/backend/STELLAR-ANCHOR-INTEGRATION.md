@@ -1,9 +1,11 @@
 # Stellar Anchor Integration
 
-> The sandbox uses an issued Stellar testnet asset, KXLM. Confirmed on-ramp
-> payments cause the treasury issuer to issue KXLM to the user's trustline;
-> verified off-ramp deposits are destroyed with the issuer's clawback
-> operation. Fiat payout remains simulated.
+> The sandbox supports two delivery modes. In the default `native_xlm` mode a
+> confirmed on-ramp payment atomically issues KXLM to an anchor-owned redemption
+> account, claws it back, and pays native XLM to the buyer. In `kxlm` mode the
+> issuer delivers KXLM directly to the buyer's trustline. Verified off-ramp
+> deposits are destroyed with the issuer's clawback operation. Fiat payout
+> remains simulated.
 
 ## 1. Scope and network
 
@@ -13,11 +15,14 @@ All operations use **Stellar testnet**. The release demonstrates:
 - KXLM issuance from the treasury issuer after confirmed sandbox payment.
 - Exact KXLM off-ramp deposit verification followed by issuer-authorized
   `Clawback`, which destroys the specified issued balance on Stellar.
+- Automatic native-XLM delivery with one atomic transaction containing KXLM
+  issuance, clawback, and a native payment. The buyer needs no KXLM trustline.
 - On-ramp issuance, off-ramp deposit, and burn/clawback transaction hashes linked
   to orders.
 - Canonical SEP-10-authenticated SEP-24 deposit and withdrawal flows for classic
   Stellar wallets, including retail-session linking and Persona approval.
-- SEP-38 indicative and wallet-owned firm quotes for the supported testnet pair.
+- SEP-38 indicative and wallet-owned firm quotes for the configured delivery
+  asset pair.
 - Clearly labelled Persona sandbox KYC verification flow; it is not a production
   compliance decision.
 - Public `stellar.toml` and federation configuration/service.
@@ -28,24 +33,52 @@ sandbox simulation; no real IDR moves.
 
 ## 2. Account and asset roles
 
-The sandbox KXLM model uses these roles:
+The sandbox uses these roles:
 
-- The configured treasury account is both the KXLM issuer and the signing
-  account for issuance and clawback. Its worker-only secret must match the
-  configured public account.
+- The configured treasury account is the KXLM issuer and the signing account for
+  issuance and clawback. Its worker-only secret must match the configured public
+  account.
+- The native-XLM reserve is the account that pays buyers in native mode. It
+  defaults to the issuer and can be separated with
+  `STELLAR_RESERVE_ACCOUNT`/`STELLAR_RESERVE_SECRET`.
+- The redemption account is anchor-owned and holds only a temporary KXLM balance
+  inside one transaction. It needs an authorized, clawback-enabled KXLM
+  trustline.
 - The issuer must have `AUTH_REVOCABLE` and `AUTH_CLAWBACK_ENABLED` set before
-  customer or deposit-account trustlines are created.
-- Customer destination accounts and the off-ramp deposit account must each
-  have an authorized KXLM trustline with clawback enabled.
+  any redemption, customer, or deposit-account trustline is created.
+- In `kxlm` mode, customer destination accounts must have an authorized KXLM
+  trustline with clawback enabled. Native mode requires no buyer trustline.
 - The off-ramp deposit account receives KXLM but does not sign its burn. The
   issuer claws back the verified amount from that account.
-- Native XLM remains necessary for account reserves and transaction fees. It
-  is not the asset being bought or sold.
+- Native XLM remains necessary for account reserves and transaction fees and is
+  the delivered asset in native mode.
 
 Public account IDs may be documented; secret seeds are never stored in
 PostgreSQL, source, logs, screenshots, or evidence.
 
-## 3. Stellar port
+## 3. Delivery modes
+
+| Mode | `ONRAMP_DELIVERY_ASSET` | Delivered asset | Buyer trustline | Settlement transaction |
+| --- | --- | --- | --- | --- |
+| Native automatic redemption (default) | `native_xlm` | XLM | none | one transaction: KXLM issue to redemption, clawback, native payment from reserve |
+| Issued delivery | `kxlm` | KXLM | required, clawback-enabled | one KXLM payment from issuer to buyer |
+
+Native delivery reserves the full delivered XLM amount plus a fee buffer. KXLM
+delivery reserves the fee buffer and records a one-for-one KXLM obligation
+against the reserve. Delivery fails closed when the reserve cannot cover
+pending deliveries and outstanding obligations.
+
+Reconciliation is operator-only:
+
+```http
+GET /v1/ops/reserve/reconciliation
+Authorization: Bearer $OPS_API_TOKEN
+```
+
+It reports reserve balance, pending deliveries, outstanding obligations,
+available balance, any shortfall, and recent ledger entries.
+
+## 4. Stellar port
 
 ```ts
 interface StellarSettlement {

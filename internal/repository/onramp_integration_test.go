@@ -23,7 +23,7 @@ import (
 //	TEST_DATABASE_DSN="postgres://postgres:postgres@localhost:5432/kailopay_test?sslmode=disable&TimeZone=UTC"
 
 var integrationTables = []string{
-	"developer_wallets", "order_financials",
+	"developer_wallets", "order_financials", "reserve_ledger_entries",
 	"webhook_attempts", "webhook_events", "webhook_endpoints", "kyc_provider_events", "kyc_inquiries", "outbox_messages",
 	"idempotency_records", "stellar_transactions", "gateway_events", "payment_checkouts",
 	"sep24_interactive_sessions", "sep38_quotes", "sep24_transactions", "sep10_challenges", "order_events", "treasury_reservations", "treasury_accounts", "orders", "api_keys",
@@ -85,7 +85,7 @@ func newIntegrationStore(t *testing.T) *integrationStore {
 	}
 	return &integrationStore{
 		db:         db,
-		onramp:     NewOnrampRepository(db, "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF", "stellar_testnet", 0),
+		onramp:     NewOnrampRepository(db, "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF", "", "", "stellar_testnet", 0),
 		kyc:        NewKYCRepository(db),
 		settlement: NewSettlementRepository(db, 5),
 		auth:       NewAuthRepository(db, 30*time.Minute),

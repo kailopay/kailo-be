@@ -543,6 +543,9 @@ func (r *OfframpRepository) ConfirmRetirement(ctx context.Context, intentID, has
 		if entity.OrderStatus(order.Status) != entity.OrderStatusRetirementProcessing {
 			return entity.ErrInvalidOrderState
 		}
+		if err := releaseKXLMObligation(tx, order, "offramp.retirement:"+intentID, now); err != nil {
+			return err
+		}
 		if err := tx.Model(&entity.OrderRecord{}).Where("id = ? AND version = ?", order.ID, order.Version).
 			Updates(map[string]any{"status": entity.OrderStatusWithdrawalProcessing, "version": order.Version + 1, "updated_at": now}).Error; err != nil {
 			return fmt.Errorf("moving order to withdrawal processing: %w", err)

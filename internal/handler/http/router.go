@@ -30,6 +30,21 @@ type routerOptions struct {
 	requireOrderPrincipal gin.HandlerFunc
 	requireSEP10          gin.HandlerFunc
 	xenditCallback        *XenditCallbackHandler
+	ops                   *OpsHandler
+	requireOperator       gin.HandlerFunc
+}
+
+// WithOps mounts operator-only custody reconciliation behind a static bearer
+// token. The route is not part of the public anchor contract.
+func WithOps(handler *OpsHandler, requireOperator gin.HandlerFunc) RouterOption {
+	return func(options *routerOptions) error {
+		if handler == nil || requireOperator == nil {
+			return errors.New("ops handler and operator middleware are required")
+		}
+		options.ops = handler
+		options.requireOperator = requireOperator
+		return nil
+	}
 }
 
 func WithWebhooks(handler *WebhookHandler) RouterOption {
@@ -379,6 +394,11 @@ func NewRouter(logger *slog.Logger, health *HealthHandler, authHandler *AuthHand
 			quoteRoutes.POST("/quote", configured.sep38.CreateQuote)
 			quoteRoutes.GET("/quote/:id", configured.sep38.GetQuote)
 		}
+	}
+	if configured.ops != nil {
+		opsRoutes := router.Group("/v1/ops")
+		opsRoutes.Use(configured.requireOperator)
+		opsRoutes.GET("/reserve/reconciliation", configured.ops.ReserveReconciliation)
 	}
 	return router, nil
 }

@@ -121,6 +121,7 @@ type Sep24InteractiveConfig struct {
 	Environment        string
 	Network            string
 	AssetIssuer        string
+	DeliveryAssetCode  string
 	TestAutoApproveKYC bool
 	Now                func() time.Time
 	NewID              func() (string, error)
@@ -170,7 +171,7 @@ func (s *Sep24InteractiveUsecase) Start(ctx context.Context, principal SEP10Prin
 	if !validClassicAccount(account) {
 		return Sep24InteractiveView{}, ErrSEP10InvalidAccount
 	}
-	normalized, err := normalizeInteractiveRequest(account, request)
+	normalized, err := normalizeInteractiveRequest(account, request, s.deliveryAssetCode())
 	if err != nil {
 		return Sep24InteractiveView{}, err
 	}
@@ -182,7 +183,7 @@ func (s *Sep24InteractiveUsecase) Start(ctx context.Context, principal SEP10Prin
 		if quoteErr != nil {
 			return Sep24InteractiveView{}, quoteErr
 		}
-		if err := applyInteractiveQuote(&normalized, quote, Sep38AssetIdentifier(s.config.AssetIssuer)); err != nil {
+		if err := applyInteractiveQuote(&normalized, quote, s.quoteAssetID(normalized.Kind)); err != nil {
 			return Sep24InteractiveView{}, err
 		}
 	}
@@ -548,7 +549,7 @@ func (s *Sep24InteractiveUsecase) browserToken() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(buffer), nil
 }
 
-func normalizeInteractiveRequest(account string, request Sep24InteractiveRequest) (Sep24InteractiveRequest, error) {
+func normalizeInteractiveRequest(account string, request Sep24InteractiveRequest, deliveryAssetCode string) (Sep24InteractiveRequest, error) {
 	request.Kind = strings.ToLower(strings.TrimSpace(request.Kind))
 	if request.Kind == "withdrawal" {
 		request.Kind = Sep24KindWithdraw
@@ -560,7 +561,13 @@ func normalizeInteractiveRequest(account string, request Sep24InteractiveRequest
 	request.DestinationToken = strings.TrimSpace(request.DestinationToken)
 	request.QuoteID = strings.TrimSpace(request.QuoteID)
 	request.IdempotencyKey = strings.TrimSpace(request.IdempotencyKey)
-	if request.Kind != Sep24KindDeposit && request.Kind != Sep24KindWithdraw || request.AssetCode != KXLMAssetCode {
+	expectedAsset := KXLMAssetCode
+	if request.Kind == Sep24KindDeposit {
+		if code := strings.TrimSpace(deliveryAssetCode); code != "" {
+			expectedAsset = code
+		}
+	}
+	if request.Kind != Sep24KindDeposit && request.Kind != Sep24KindWithdraw || request.AssetCode != expectedAsset {
 		return Sep24InteractiveRequest{}, ErrSEP24InvalidRequest
 	}
 	if request.Kind == Sep24KindDeposit {
@@ -582,6 +589,20 @@ func normalizeInteractiveRequest(account string, request Sep24InteractiveRequest
 		return Sep24InteractiveRequest{}, ErrSEP24InvalidRequest
 	}
 	return request, nil
+}
+
+func (s *Sep24InteractiveUsecase) deliveryAssetCode() string {
+	if code := strings.TrimSpace(s.config.DeliveryAssetCode); code != "" {
+		return code
+	}
+	return KXLMAssetCode
+}
+
+func (s *Sep24InteractiveUsecase) quoteAssetID(kind string) string {
+	if kind == Sep24KindDeposit && s.deliveryAssetCode() == NativeXLMAssetCode {
+		return Sep38XLMAsset
+	}
+	return Sep38AssetIdentifier(s.config.AssetIssuer)
 }
 
 func applyInteractiveQuote(request *Sep24InteractiveRequest, quote Sep38QuoteView, assetID string) error {

@@ -1285,7 +1285,10 @@ paths:
       tags: [SEP-24]
       operationId: getSEP24Info
       summary: Get supported SEP-24 sandbox assets and limits
-      description: Deposit limits use IDR minor units in this sandbox; withdrawal limits use exact KXLM units.
+      description: |
+        Deposit limits use asset units and advertise the configured delivery
+        asset: native `XLM` for automatic redemption, or issued `KXLM` when
+        selected. Withdrawal limits always use exact KXLM units.
       responses:
         '200':
           description: Supported testnet KXLM deposit and withdrawal configuration
@@ -1878,6 +1881,31 @@ paths:
           description: Callback accepted, replayed, or safely retained
         '401':
           description: Invalid callback token or malformed/unsupported callback payload
+  /v1/ops/reserve/reconciliation:
+    get:
+      tags: [Operations]
+      operationId: getReserveReconciliation
+      summary: Reconcile the native XLM reserve against issued obligations
+      description: |
+        Operator-only. Protected by a static bearer token (`OPS_API_TOKEN`) and
+        never exposed to customer API keys or SEP-10 tokens. Reports the
+        append-only reserve ledger, pending native deliveries, outstanding KXLM
+        obligations, and any shortfall.
+      security:
+        - operatorBearer: []
+      responses:
+        '200':
+          description: Reserve reconciliation with recent ledger entries
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReserveReconciliation'
+        '401':
+          description: Missing or invalid operator credentials
+        '404':
+          description: Operator surface is disabled
+        '503':
+          description: Reconciliation is temporarily unavailable
 components:
   securitySchemes:
     sep10Bearer:
@@ -1903,6 +1931,10 @@ components:
       in: header
       name: Persona-Signature
       description: Timestamped HMAC signature calculated by Persona over the exact callback body.
+    operatorBearer:
+      type: http
+      scheme: bearer
+      description: Static operator token from OPS_API_TOKEN. Never accepted on customer routes.
   parameters:
     DeveloperClientID:
       name: client_id
@@ -1954,6 +1986,35 @@ components:
       schema: {type: string}
       description: Opaque cursor returned by the previous page.
   schemas:
+    ReserveReconciliation:
+      type: object
+      required: [network, account, reserve_balance_stroops, pending_deliveries_stroops, outstanding_obligations_stroops, minimum_reserve_stroops, available_stroops, shortfall_stroops, invariant_holds, entries, observed_at]
+      properties:
+        network: {type: string, enum: [stellar_testnet]}
+        account: {type: string}
+        reserve_balance_stroops: {type: integer, format: int64}
+        pending_deliveries_stroops: {type: integer, format: int64}
+        outstanding_obligations_stroops: {type: integer, format: int64}
+        minimum_reserve_stroops: {type: integer, format: int64}
+        operating_buffer_stroops: {type: integer, format: int64}
+        available_stroops: {type: integer, format: int64}
+        shortfall_stroops: {type: integer, format: int64}
+        invariant_holds: {type: boolean}
+        observed_at: {type: string, format: date-time}
+        entries:
+          type: array
+          items:
+            type: object
+            required: [id, entry_type, amount_stroops, reference, created_at]
+            properties:
+              id: {type: string}
+              entry_type:
+                type: string
+                enum: [credit, debit, pending_delivery, pending_release, obligation, obligation_release, adjustment]
+              amount_stroops: {type: integer, format: int64}
+              reference: {type: string}
+              order_id: {type: string}
+              created_at: {type: string, format: date-time}
     SEP10ChallengeResponse:
       type: object
       required: [transaction]
@@ -2775,30 +2836,50 @@ components:
         paging_id: {type: string, nullable: true}
     SEP24AssetInfoMap:
       type: object
-      required: [KXLM]
+      description: |
+        Asset keys depend on deployment configuration. The deposit map advertises
+        the configured delivery asset: `XLM` in automatic-redemption mode, or
+        `KXLM` when issued delivery is selected. The withdraw map always
+        advertises the issued `KXLM` off-ramp asset.
       properties:
+        XLM:
+          $ref: '#/components/schemas/SEP24AssetInfo'
         KXLM:
-          type: object
-          required: [enabled, min_amount, max_amount, fee_fixed, fee_percent]
-          properties:
-            enabled: {type: boolean}
-            min_amount: {type: string, description: Minimum amount in KXLM units.}
-            max_amount: {type: string, description: Maximum amount in KXLM units.}
-            fee_fixed: {type: number, minimum: 0}
-            fee_percent: {type: number, minimum: 0}
-            auth_required: {type: boolean}
-            auth_revocable: {type: boolean}
-            clawback_enabled: {type: boolean}
+          $ref: '#/components/schemas/SEP24AssetInfo'
+    SEP24AssetInfo:
+      type: object
+      required: [enabled, min_amount, max_amount, fee_fixed, fee_percent]
+      properties:
+        enabled: {type: boolean}
+        min_amount: {type: string, description: Minimum amount in asset units.}
+        max_amount: {type: string, description: Maximum amount in asset units.}
+        fee_fixed: {type: number, minimum: 0}
+        fee_percent: {type: number, minimum: 0}
+        issuer:
+          type: string
+          description: Present only for the issued KXLM asset; native XLM has no issuer.
+        auth_required:
+          type: boolean
+          description: Present only for KXLM.
+        auth_revocable:
+          type: boolean
+          description: Present only for KXLM.
+        clawback_enabled:
+          type: boolean
+          description: Present only for KXLM.
     SEP24DepositRequest:
       type: object
       additionalProperties: false
       required: [asset_code]
       properties:
-        asset_code: {type: string, enum: [KXLM]}
+        asset_code:
+          type: string
+          enum: [XLM, KXLM]
+          description: Must match the configured delivery asset.
         amount:
           type: string
           pattern: '^[0-9]+(\.[0-9]{1,7})?$'
-          description: Optional KXLM deposit amount; the interactive flow collects it when omitted.
+          description: Optional asset deposit amount; the interactive flow collects it when omitted.
         amount_minor:
           type: string
           pattern: '^[1-9][0-9]*$'
@@ -2810,7 +2891,7 @@ components:
           description: Optional Stellar destination; defaults to the authenticated SEP-10 account.
         asset_issuer:
           type: string
-          description: Must match the configured KXLM issuer when present.
+          description: Must match the configured KXLM issuer when present; omit for native XLM.
         memo: {type: string, maxLength: 28}
         memo_type: {type: string, enum: [text]}
         payment_method: {type: string, enum: [xendit, qris, bri_va]}
@@ -2866,6 +2947,20 @@ components:
         withdraw_memo_type: {type: string, enum: [text]}
         amount_in: {type: string}
         amount_out: {type: string}
+        amount_in_asset:
+          type: string
+          enum: [XLM, KXLM]
+          description: Delivered asset for withdrawals; the wallet-facing asset of amount_in.
+        amount_in_asset_issuer:
+          type: string
+          description: Present only when amount_in_asset is issued KXLM.
+        amount_out_asset:
+          type: string
+          enum: [XLM, KXLM]
+          description: Delivered asset for deposits. Native XLM has no issuer and never exposes internal redemption accounts.
+        amount_out_asset_issuer:
+          type: string
+          description: Present only when amount_out_asset is issued KXLM.
         quote_id: {type: string}
         external_transaction_id: {type: string}
         amount_fee: {type: string, description: "Fee charged, zero for the sandbox."}

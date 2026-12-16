@@ -22,6 +22,16 @@ disposable PostgreSQL at `TEST_DATABASE_DSN`.
 | 15 | Production transport/config/abuse controls | `go test ./internal/platform/ ./internal/handler/middleware/ -run 'TestProduction|TestLoadRejectsUnsafe|TestRequireFetchMetadata|TestRateLimit|TestSecurityHeaders'` |
 | 16 | Evidence pack is runnable and honest | `cd kailo-be && ./scripts/demo.sh` against a booted API |
 
+## Automatic redemption (2026-12)
+
+| Ticket | Claim | Test / command |
+| --- | --- | --- |
+| AR-01 | Native delivery is one atomic issue/clawback/pay transaction; KXLM mode remains green | `go test ./internal/adapter/stellar/ -run 'TestBuildNativeRedemption|TestBuildCreatesSignedNative'` and `go test ./internal/usecase/ -run 'TestCreateNative'` |
+| AR-02 | Reserve ledger, concurrency, failure release, and invariant | `TEST_DATABASE_DSN=... go test ./internal/repository/ -run 'TestNative|TestConcurrentNative|TestReserveReconciliation|TestKXLMObligation'` |
+| AR-03 | SEP-24/SEP-38 advertise the configured delivery asset | `go test ./internal/handler/http/ -run 'TestSEP24InfoAdvertisesNative|TestSEP24NativeProjection'` and `cd e2e && pnpm test:e2e` |
+| AR-04 | Bootstrap, floor, and native-mode protocol contract | `go run ./cmd/bootstrap` on Stellar testnet, then `cd e2e && pnpm test:e2e` |
+| AR-05 | Production config and signer-separation guardrails | `go test ./internal/platform/ -run 'TestWeek1Config|TestProduction'` |
+
 Overall gates:
 
 ```sh

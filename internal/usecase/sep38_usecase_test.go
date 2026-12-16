@@ -114,3 +114,12 @@ func TestSep38RejectsXLMAmountOutsideIDRRange(t *testing.T) {
 		t.Fatalf("Price() error = %v, want ErrAmountOutOfRange", err)
 	}
 }
+
+func TestSep38AssetIdentifierMatchesConfiguredDeliveryAsset(t *testing.T) {
+	if got := Sep38AssetIdentifier(""); got != Sep38XLMAsset {
+		t.Fatalf("native asset identifier = %q, want %q", got, Sep38XLMAsset)
+	}
+	if got := Sep38AssetIdentifier("GISSUER"); got != "stellar:KXLM:GISSUER" {
+		t.Fatalf("KXLM asset identifier = %q", got)
+	}
+}

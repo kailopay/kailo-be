@@ -65,6 +65,14 @@ No browser download is required because every spec uses the request fixture.
 | --- | --- | --- | --- |
 | `API_BASE_URL` | no | `http://localhost:8080` | API under test |
 | `DATABASE_DSN` | yes | — | Disposable PostgreSQL used for assertions |
+| `E2E_OPS_TOKEN` | no | — | Operator token used to assert reserve reconciliation when enabled |
+| `SKIP_API_CHECK` | no | — | Set to `1` for DB-only schema runs |
+
+Native automatic-redemption checks: configure the API with
+`ONRAMP_DELIVERY_ASSET=native_xlm`, a funded reserve, and a provisioned
+redemption account. The protocol spec derives the configured delivery asset from
+`/sep24/info`, so the same suite also covers `kxlm` mode. `E2E_OPS_TOKEN` enables
+the operator reconciliation assertion.
 
 Safety guard: the database name must contain `e2e` or `test`. The suite refuses
 to connect otherwise, and `resetOperationalData()` refuses to truncate.

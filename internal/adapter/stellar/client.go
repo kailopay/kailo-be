@@ -35,13 +35,16 @@ type Config struct {
 	MaxBaseFee int64
 	// AllowClawback gates the issuer clawback operation used by retirement.
 	AllowClawback bool
+	// Signers overrides secret-based signing. Composition roots can inject
+	// local or external signers, including a separate reserve-account signer.
+	Signers []Signer
 }
 
 type Client struct {
 	baseURL       *url.URL
 	passphrase    string
-	signer        *keypair.Full
-	signers       []*keypair.Full
+	signers       []Signer
+	signerByAddr  map[string]Signer
 	httpClient    *http.Client
 	txTimeout     time.Duration
 	maxBaseFee    int64
@@ -56,24 +59,44 @@ func New(config Config) (*Client, error) {
 	if err != nil || config.NetworkPassphrase == "" || config.TransactionTimeout <= 0 {
 		return nil, errors.New("valid Stellar configuration is required")
 	}
-	signer, err := keypair.ParseFull(config.TreasurySecret)
-	if err != nil {
-		return nil, errors.New("valid Stellar signing secret is required")
+	signers := make([]Signer, 0, len(config.Signers)+2)
+	signers = append(signers, config.Signers...)
+	if strings.TrimSpace(config.TreasurySecret) != "" {
+		primary, err := NewLocalSigner(config.TreasurySecret)
+		if err != nil {
+			return nil, errors.New("valid Stellar signing secret is required")
+		}
+		signers = append(signers, primary)
 	}
-	if expected := strings.TrimSpace(config.ExpectedSignerAddress); expected != "" && signer.Address() != expected {
-		return nil, errors.New("stellar signer does not match the configured account")
-	}
-	signers := []*keypair.Full{signer}
-	if secondary := strings.TrimSpace(config.SecondarySecret); secondary != "" {
-		secondaryKey, secondaryErr := keypair.ParseFull(secondary)
-		if secondaryErr != nil || secondaryKey.Address() == signer.Address() {
+	if strings.TrimSpace(config.SecondarySecret) != "" {
+		secondary, err := NewLocalSigner(config.SecondarySecret)
+		if err != nil {
 			return nil, errors.New("valid and distinct secondary Stellar signing secret is required")
 		}
-		signers = append(signers, secondaryKey)
+		signers = append(signers, secondary)
+	}
+	if len(signers) == 0 {
+		return nil, errors.New("valid Stellar signing secret is required")
+	}
+	signerByAddr := make(map[string]Signer, len(signers))
+	for _, signer := range signers {
+		address := strings.TrimSpace(signer.Address())
+		if address == "" {
+			return nil, errors.New("Stellar signer has no address")
+		}
+		if _, exists := signerByAddr[address]; exists {
+			return nil, errors.New("valid and distinct secondary Stellar signing secret is required")
+		}
+		signerByAddr[address] = signer
+	}
+	if expected := strings.TrimSpace(config.ExpectedSignerAddress); expected != "" {
+		if _, ok := signerByAddr[expected]; !ok {
+			return nil, errors.New("stellar signer does not match the configured account")
+		}
 	}
 	client.passphrase = config.NetworkPassphrase
-	client.signer = signer
 	client.signers = signers
+	client.signerByAddr = signerByAddr
 	client.allowClawback = config.AllowClawback
 	client.txTimeout = config.TransactionTimeout
 	if config.MaxBaseFee > txnbuild.MinBaseFee {
@@ -91,7 +114,7 @@ func NewBalanceReader(horizonURL string, httpClient *http.Client) (*Client, erro
 }
 
 func (c *Client) Build(ctx context.Context, transfer usecase.Transfer) (usecase.BuiltTransaction, error) {
-	if c.signer == nil || transfer.Source != c.signer.Address() || transfer.Amount.Validate() != nil {
+	if transfer.Source == "" || c.signerByAddr[transfer.Source] == nil || transfer.Amount.Validate() != nil {
 		return usecase.BuiltTransaction{}, errors.New("invalid Stellar transfer")
 	}
 	account, err := c.account(ctx, transfer.Source)
@@ -110,39 +133,50 @@ func (c *Client) Build(ctx context.Context, transfer usecase.Transfer) (usecase.
 	if assetCode == "" { // Old persisted intents predate explicit asset metadata.
 		assetCode = usecase.NativeXLMAssetCode
 	}
-	var asset txnbuild.Asset
+	var operations []txnbuild.Operation
 	switch {
 	case assetCode == usecase.NativeXLMAssetCode && transfer.AssetIssuer == "":
-		asset = txnbuild.NativeAsset{}
-	case assetCode == usecase.KXLMAssetCode && transfer.AssetIssuer == c.signer.Address():
-		if !account.AuthRevocable || !account.AuthClawbackEnabled {
-			return usecase.BuiltTransaction{}, errors.New("KXLM issuer clawback flags are not enabled")
+		if transfer.RedemptionAccount != "" {
+			operations, err = c.nativeRedemptionOperations(ctx, account, transfer)
+			if err != nil {
+				return usecase.BuiltTransaction{}, err
+			}
+			break
 		}
-		asset = txnbuild.CreditAsset{Code: assetCode, Issuer: transfer.AssetIssuer}
-	default:
-		return usecase.BuiltTransaction{}, errors.New("unsupported Stellar asset or issuer")
-	}
-	var operation txnbuild.Operation
-	if transfer.ClawbackFrom != "" {
-		if !c.allowClawback {
-			return usecase.BuiltTransaction{}, errors.New("issuer clawback is disabled")
-		}
-		if transfer.Destination != "" || asset.IsNative() || transfer.ClawbackFrom == c.signer.Address() {
+		if transfer.ClawbackFrom != "" {
 			return usecase.BuiltTransaction{}, errors.New("invalid Stellar clawback")
 		}
-		holder, err := c.account(ctx, transfer.ClawbackFrom)
-		if err != nil {
-			return usecase.BuiltTransaction{}, err
-		}
-		if !holder.hasClawbackTrustline(assetCode, transfer.AssetIssuer) {
-			return usecase.BuiltTransaction{}, errors.New("KXLM holder trustline is missing or not clawback-enabled")
-		}
-		operation = &txnbuild.Clawback{From: transfer.ClawbackFrom, Amount: transfer.Amount.String(), Asset: asset}
-	} else {
 		if transfer.Destination == "" {
 			return usecase.BuiltTransaction{}, errors.New("invalid Stellar destination")
 		}
-		if !asset.IsNative() {
+		operations = []txnbuild.Operation{&txnbuild.Payment{Destination: transfer.Destination, Amount: transfer.Amount.String(), Asset: txnbuild.NativeAsset{}}}
+	case assetCode == usecase.KXLMAssetCode && transfer.AssetIssuer == transfer.Source:
+		if !account.AuthRevocable || !account.AuthClawbackEnabled {
+			return usecase.BuiltTransaction{}, errors.New("KXLM issuer clawback flags are not enabled")
+		}
+		asset := txnbuild.CreditAsset{Code: assetCode, Issuer: transfer.AssetIssuer}
+		if transfer.RedemptionAccount != "" {
+			return usecase.BuiltTransaction{}, errors.New("native redemption requires native delivery")
+		}
+		if transfer.ClawbackFrom != "" {
+			if !c.allowClawback {
+				return usecase.BuiltTransaction{}, errors.New("issuer clawback is disabled")
+			}
+			if transfer.Destination != "" || transfer.ClawbackFrom == transfer.Source {
+				return usecase.BuiltTransaction{}, errors.New("invalid Stellar clawback")
+			}
+			holder, err := c.account(ctx, transfer.ClawbackFrom)
+			if err != nil {
+				return usecase.BuiltTransaction{}, err
+			}
+			if !holder.hasClawbackTrustline(assetCode, transfer.AssetIssuer) {
+				return usecase.BuiltTransaction{}, errors.New("KXLM holder trustline is missing or not clawback-enabled")
+			}
+			operations = []txnbuild.Operation{&txnbuild.Clawback{From: transfer.ClawbackFrom, Amount: transfer.Amount.String(), Asset: asset}}
+		} else {
+			if transfer.Destination == "" {
+				return usecase.BuiltTransaction{}, errors.New("invalid Stellar destination")
+			}
 			destination, err := c.account(ctx, transfer.Destination)
 			if err != nil {
 				return usecase.BuiltTransaction{}, err
@@ -150,20 +184,22 @@ func (c *Client) Build(ctx context.Context, transfer usecase.Transfer) (usecase.
 			if !destination.hasClawbackTrustline(assetCode, transfer.AssetIssuer) {
 				return usecase.BuiltTransaction{}, errors.New("KXLM destination trustline is missing or not clawback-enabled")
 			}
+			operations = []txnbuild.Operation{&txnbuild.Payment{Destination: transfer.Destination, Amount: transfer.Amount.String(), Asset: asset}}
 		}
-		operation = &txnbuild.Payment{Destination: transfer.Destination, Amount: transfer.Amount.String(), Asset: asset}
+	default:
+		return usecase.BuiltTransaction{}, errors.New("unsupported Stellar asset or issuer")
 	}
 	transaction, err := txnbuild.NewTransaction(txnbuild.TransactionParams{
-		SourceAccount: &source, IncrementSequenceNum: true, Operations: []txnbuild.Operation{operation},
+		SourceAccount: &source, IncrementSequenceNum: true, Operations: operations,
 		BaseFee: c.baseFee(ctx), Memo: txnbuild.MemoText(memo),
 		Preconditions: txnbuild.Preconditions{TimeBounds: txnbuild.NewTimeout(int64(c.txTimeout.Seconds()))},
 	})
 	if err != nil {
 		return usecase.BuiltTransaction{}, fmt.Errorf("building Stellar transaction: %w", err)
 	}
-	signed, err := transaction.Sign(c.passphrase, c.signers...)
+	signed, err := c.sign(ctx, transaction)
 	if err != nil {
-		return usecase.BuiltTransaction{}, fmt.Errorf("signing Stellar transaction: %w", err)
+		return usecase.BuiltTransaction{}, err
 	}
 	hash, err := signed.HashHex(c.passphrase)
 	if err != nil {
@@ -174,6 +210,63 @@ func (c *Client) Build(ctx context.Context, transfer usecase.Transfer) (usecase.
 		return usecase.BuiltTransaction{}, fmt.Errorf("encoding Stellar transaction: %w", err)
 	}
 	return usecase.BuiltTransaction{Hash: hash, Envelope: envelope}, nil
+}
+
+// nativeRedemptionOperations returns issue, clawback, and native payment
+// operations for one atomic redemption. The order matters: KXLM is issued to
+// the redemption account, immediately clawed back by the issuer, and only then
+// is native XLM paid to the buyer. If any operation fails, Stellar aborts the
+// whole transaction, so no KXLM can remain at the redemption account.
+func (c *Client) nativeRedemptionOperations(ctx context.Context, issuer horizonAccount, transfer usecase.Transfer) ([]txnbuild.Operation, error) {
+	if !c.allowClawback {
+		return nil, errors.New("issuer clawback is disabled")
+	}
+	redemption := strings.TrimSpace(transfer.RedemptionAccount)
+	reserve := strings.TrimSpace(transfer.ReserveAccount)
+	if reserve == "" {
+		reserve = transfer.Source
+	}
+	if redemption == "" || redemption == transfer.Source || redemption == transfer.Destination || transfer.Destination == "" {
+		return nil, errors.New("invalid native redemption accounts")
+	}
+	if c.signerByAddr[reserve] == nil && reserve != transfer.Source {
+		return nil, errors.New("reserve account signer is not configured")
+	}
+	if !issuer.AuthRevocable || !issuer.AuthClawbackEnabled {
+		return nil, errors.New("KXLM issuer clawback flags are not enabled")
+	}
+	redemptionAccount, err := c.account(ctx, redemption)
+	if err != nil {
+		return nil, err
+	}
+	if !redemptionAccount.hasClawbackTrustline(usecase.KXLMAssetCode, transfer.Source) {
+		return nil, errors.New("redemption account trustline is missing or not clawback-enabled")
+	}
+	asset := txnbuild.CreditAsset{Code: usecase.KXLMAssetCode, Issuer: transfer.Source}
+	return []txnbuild.Operation{
+		&txnbuild.Payment{Destination: redemption, Amount: transfer.Amount.String(), Asset: asset},
+		&txnbuild.Clawback{From: redemption, Amount: transfer.Amount.String(), Asset: asset},
+		&txnbuild.Payment{Destination: transfer.Destination, Amount: transfer.Amount.String(), Asset: txnbuild.NativeAsset{}, SourceAccount: reserve},
+	}, nil
+}
+
+func (c *Client) sign(ctx context.Context, transaction *txnbuild.Transaction) (*txnbuild.Transaction, error) {
+	hash, err := transaction.Hash(c.passphrase)
+	if err != nil {
+		return nil, fmt.Errorf("hashing Stellar transaction for signing: %w", err)
+	}
+	signed := transaction
+	for _, signer := range c.signers {
+		signature, err := signer.SignHash(ctx, hash[:])
+		if err != nil {
+			return nil, fmt.Errorf("signing Stellar transaction: %w", err)
+		}
+		signed, err = signed.AddSignatureBase64(c.passphrase, signer.Address(), signature)
+		if err != nil {
+			return nil, fmt.Errorf("applying Stellar signature: %w", err)
+		}
+	}
+	return signed, nil
 }
 
 func (c *Client) ValidateDestination(account string) error {
@@ -500,6 +593,46 @@ func (c *Client) ValidateCreditAssetTrustline(ctx context.Context, accountID, co
 	}
 	if !account.hasClawbackTrustline(code, issuer) {
 		return errors.New("KXLM trustline is missing or not clawback-enabled")
+	}
+	return nil
+}
+
+// ValidateNativeDeliveryReadiness fails closed when the issuer, reserve, or
+// redemption roles cannot support the atomic issue/clawback/pay transaction.
+func (c *Client) ValidateNativeDeliveryReadiness(ctx context.Context, redemption, reserve, issuer string) error {
+	redemption = strings.TrimSpace(redemption)
+	reserve = strings.TrimSpace(reserve)
+	issuer = strings.TrimSpace(issuer)
+	if redemption == "" || issuer == "" {
+		return errors.New("native delivery requires issuer and redemption accounts")
+	}
+	if redemption == issuer {
+		return errors.New("redemption account must differ from the issuer")
+	}
+	if reserve == "" {
+		reserve = issuer
+	}
+	if reserve == redemption {
+		return errors.New("redemption account must differ from the reserve account")
+	}
+	issuerAccount, err := c.account(ctx, issuer)
+	if err != nil {
+		return fmt.Errorf("reading KXLM issuer: %w", err)
+	}
+	if !issuerAccount.AuthRevocable || !issuerAccount.AuthClawbackEnabled {
+		return errors.New("KXLM issuer clawback flags are not enabled")
+	}
+	redemptionAccount, err := c.account(ctx, redemption)
+	if err != nil {
+		return fmt.Errorf("reading redemption account: %w", err)
+	}
+	if !redemptionAccount.hasClawbackTrustline(usecase.KXLMAssetCode, issuer) {
+		return errors.New("redemption account trustline is missing or not clawback-enabled")
+	}
+	if reserve != issuer {
+		if _, err := c.account(ctx, reserve); err != nil {
+			return fmt.Errorf("reading reserve account: %w", err)
+		}
 	}
 	return nil
 }

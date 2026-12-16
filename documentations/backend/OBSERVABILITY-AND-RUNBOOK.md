@@ -244,3 +244,32 @@ Because live dependencies may be unavailable during review, retain:
 - Release tag, OpenAPI, test result, and demo recording.
 
 Evidence complements live URLs; it does not justify claiming behavior that never completed.
+
+## 15. Automatic-redemption reserve reconciliation
+
+Native XLM delivery is backed by the append-only `reserve_ledger_entries`
+table. Query the operator-only surface:
+
+```http
+GET /v1/ops/reserve/reconciliation
+Authorization: Bearer $OPS_API_TOKEN
+```
+
+Check `invariant_holds` and `shortfall_stroops` every operational day and after
+every rebalance. A non-zero shortfall means the reserve cannot cover pending
+native deliveries plus outstanding KXLM obligations. Do not top up by editing
+the ledger: fund the reserve on Stellar testnet, then record the credit with
+`go run ./cmd/bootstrap -fund-stroops <n>` or an explicit operator credit.
+
+Incident rules:
+
+- **Shortfall with no external movement:** pause native delivery, preserve the
+  order and ledger rows, and reconcile against Horizon before resuming.
+- **Unknown settlement:** the atomic transaction either applied all three
+  operations or none. Query Horizon by persisted hash; never rebuild an unknown
+  transaction before reconciliation.
+- **Redemption account holds KXLM after a reported failure:** this should be
+  impossible because the clawback is in the same transaction. Treat it as a
+  high-severity correctness defect and preserve all evidence.
+- **Issuer or reserve signer loss:** follow `STELLAR-OPERATIONS.md`; delivery
+  stays stopped until the configured signer set is restored.

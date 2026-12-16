@@ -258,3 +258,18 @@ Before `v0.1.0`:
 - Known non-blocking limitations are documented in release notes and Completion Report.
 
 Flaky external tests are not silently re-run until green; record the failed attempt, identify external versus product cause, and retain final evidence.
+
+## 15. Automatic-redemption verification
+
+- Unit tests cover both delivery modes, reservation math, operation order, and
+  the signer port.
+- PostgreSQL integration tests prove reserve shortfall rejection, concurrent
+  delivery serialization, confirmation debits, failure/expiry release, the 1:1
+  obligation invariant, and that KXLM issuance/clawback still satisfies it.
+- Protocol tests assert native and KXLM SEP-24 info, SEP-38 identifiers,
+  transaction projections, and operator-surface protection.
+- The testnet runbook exercises `cmd/bootstrap`, a native buy, and a failed
+  delivery. It asserts the buyer's XLM balance increased, the redemption account
+  holds zero KXLM, total KXLM supply is unchanged, and a failed delivery leaves
+  no KXLM at the redemption account while releasing the reservation.
+- Every money-moving check uses Stellar testnet only. No real IDR moves.
