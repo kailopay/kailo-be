@@ -22,12 +22,20 @@ func NewConsoleSender(logger *slog.Logger) *ConsoleSender {
 }
 
 func (s *ConsoleSender) SendEmailVerification(_ context.Context, email, link string) error {
-	s.logger.Info("email verification link", slog.String("email", email), slog.String("link", link))
+	s.logger.Info(
+		"email verification queued",
+		slog.String("email", email),
+		slog.String("link_redacted", redactAuthLink(link)),
+	)
 	return nil
 }
 
 func (s *ConsoleSender) SendPasswordReset(_ context.Context, email, link string) error {
-	s.logger.Info("password reset link", slog.String("email", email), slog.String("link", link))
+	s.logger.Info(
+		"password reset queued",
+		slog.String("email", email),
+		slog.String("link_redacted", redactAuthLink(link)),
+	)
 	return nil
 }
 
