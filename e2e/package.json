@@ -2,7 +2,7 @@
   "name": "@kailopay/e2e",
   "version": "0.1.0",
   "private": true,
-  "description": "Request-only Playwright API suite that verifies KailoPay against local PostgreSQL.",
+  "description": "Playwright suite that verifies the KailoPay API, PostgreSQL state, and Swagger docs.",
   "scripts": {
     "test:e2e": "playwright test",
     "test:e2e:debug": "playwright test --debug",

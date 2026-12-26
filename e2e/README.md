@@ -1,8 +1,9 @@
 # KailoPay end-to-end API suite
 
-Request-only Playwright suite that drives the public HTTP API and asserts the
-resulting state directly in local PostgreSQL. There is no browser: Playwright's
-`APIRequestContext` handles requests, and `pg` reads the database.
+Playwright suite that drives the public HTTP API, asserts the resulting state
+directly in local PostgreSQL, and opens the Swagger docs in Chromium. API specs
+use Playwright's `APIRequestContext` and `pg`. The docs spec uses a real
+browser.
 
 This is the reviewer-facing acceptance gate for the portfolio hardening plan.
 See `.scratch/portfolio-hardening/spec.md` at the workspace root.
@@ -57,7 +58,11 @@ Edit `e2e/.env` if your ports differ. Then run:
 pnpm test:e2e
 ```
 
-No browser download is required because every spec uses the request fixture.
+Install Chromium once before the docs spec:
+
+```sh
+pnpm exec playwright install chromium
+```
 
 ## Environment
 

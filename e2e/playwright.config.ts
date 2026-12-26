@@ -1,5 +1,5 @@
 import 'dotenv/config';
-import { defineConfig } from '@playwright/test';
+import { defineConfig, devices } from '@playwright/test';
 
 const baseURL = process.env.API_BASE_URL ?? 'http://localhost:8080';
 
@@ -24,11 +24,21 @@ export default defineConfig({
       Accept: 'application/json',
     },
   },
-  // Request-only: no browser project and no browser download required.
   projects: [
     {
       name: 'api',
       testMatch: /.*\.spec\.ts$/,
+      testIgnore: /docs\.spec\.ts$/,
+    },
+    {
+      name: 'docs',
+      testMatch: /docs\.spec\.ts$/,
+      timeout: 45_000,
+      use: {
+        ...devices['Desktop Chrome'],
+        baseURL,
+        screenshot: 'on',
+      },
     },
   ],
 });
