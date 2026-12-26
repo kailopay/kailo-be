@@ -40,6 +40,9 @@ go.work
 go.work.sum
 
 /docs/*
+!/docs/
+!/docs/agents/
+!/docs/agents/**
 .zcode/
 
 /.minio-certs/*
