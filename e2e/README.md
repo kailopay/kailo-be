@@ -117,7 +117,7 @@ Run this as a dedicated job with a PostgreSQL service:
 1. Start PostgreSQL and create `kailopay_e2e`.
 2. Apply migrations with the migration command.
 3. Start the API and worker.
-4. `pnpm --dir e2e install` and `pnpm --dir e2e test:e2e`.
+4. `pnpm --dir e2e install`, `pnpm --dir e2e exec playwright install --with-deps chromium`, and `pnpm --dir e2e test:e2e`.
 
 The job must fail on migration, contract, or assertion failures.
 

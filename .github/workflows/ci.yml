@@ -191,7 +191,10 @@ jobs:
       - name: Install e2e deps
         working-directory: e2e
         run: pnpm install --frozen-lockfile=false
-      - name: Run Playwright e2e (API + DB)
+      - name: Install Playwright Chromium
+        working-directory: e2e
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Run Playwright e2e (API + DB + docs)
         working-directory: e2e
         env:
           API_BASE_URL: http://localhost:8080
