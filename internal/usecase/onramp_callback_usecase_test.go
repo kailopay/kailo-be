@@ -2,6 +2,7 @@ package usecase
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/febry3/kailopay-be/internal/entity"
@@ -48,6 +49,35 @@ func (s *callbackStoreFake) ConfirmPaymentAndEnqueue(context.Context, PaymentCon
 	return nil
 }
 func (s *callbackStoreFake) CompleteCallback(context.Context, string, string) error { return nil }
+
+type missingCheckoutCallbackStore struct {
+	callbackStoreFake
+	completed bool
+}
+
+func (s *missingCheckoutCallbackStore) ExpectedPayment(context.Context, string) (ExpectedPayment, error) {
+	return ExpectedPayment{}, ErrOrderNotFound
+}
+
+func (s *missingCheckoutCallbackStore) CompleteCallback(context.Context, string, string) error {
+	s.completed = true
+	return nil
+}
+
+func TestCallbackWithoutCheckoutLeavesReceiptUnprocessed(t *testing.T) {
+	store := &missingCheckoutCallbackStore{}
+	service, err := NewOnrampCallbackUsecase(callbackGatewayFake{}, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = service.Process(context.Background(), []byte(`{"event":"payment.capture"}`), "token")
+	if !errors.Is(err, ErrOrderNotFound) {
+		t.Fatalf("Process() error = %v, want ErrOrderNotFound", err)
+	}
+	if store.completed {
+		t.Fatal("CompleteCallback called when checkout row is missing")
+	}
+}
 
 func TestPaidCallbackReplayCreatesOneSettlementIntent(t *testing.T) {
 	store := &callbackStoreFake{}
