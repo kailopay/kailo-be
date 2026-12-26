@@ -859,27 +859,6 @@ paths:
         '401': {description: Missing or invalid local session}
         '403': {description: Developer Mode is disabled}
         '404': {description: Endpoint not found for this user}
-    post:
-      tags: [Developer webhooks]
-      operationId: testWebhookEndpoint
-      summary: Queue a signed webhook test event
-      description: Queues a synthetic sandbox event for the endpoint. The test has no order or payment effect.
-      security:
-        - kailoSession: []
-      parameters:
-        - name: id
-          in: path
-          required: true
-          schema: {type: string, format: uuid}
-      responses:
-        '202':
-          description: Signed test delivery queued
-          content:
-            application/json:
-              schema: {$ref: '#/components/schemas/WebhookQueuedResponse'}
-        '401': {description: Missing or invalid local session}
-        '403': {description: Developer Mode is disabled}
-        '404': {description: Endpoint not found for this user}
     delete:
       tags: [Developer webhooks]
       operationId: disableWebhookEndpoint
@@ -921,6 +900,28 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /v1/webhook-endpoints/{id}/test:
+    post:
+      tags: [Developer webhooks]
+      operationId: testWebhookEndpoint
+      summary: Queue a signed webhook test event
+      description: Queues a synthetic sandbox event for the endpoint. The test has no order or payment effect.
+      security:
+        - kailoSession: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        '202':
+          description: Signed test delivery queued
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/WebhookQueuedResponse'}
+        '401': {description: Missing or invalid local session}
+        '403': {description: Developer Mode is disabled}
+        '404': {description: Endpoint not found for this user}
   /v1/webhook-deliveries:
     get:
       tags: [Developer webhooks]

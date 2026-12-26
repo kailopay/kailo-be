@@ -194,7 +194,7 @@ Do not manually create an unrelated Stellar transfer as a shortcut; it breaks au
 - Inspect attempt status, HTTP code, duration, and safe error.
 - Respect retry policy; do not retry permanent `4xx` blindly.
 - For manual replay, retain the same public event ID and add an attempt.
-- Ask consumer to verify signature using raw body/timestamp and deduplicate by event ID.
+- Ask consumer to verify signature using `<timestamp>.<event_id>.` plus raw body bytes and deduplicate by event ID.
 
 ## 12. Runbook: suspected secret exposure
 

@@ -89,7 +89,6 @@ func (s *OnrampCallbackUsecase) Process(ctx context.Context, raw []byte, token s
 	}
 	expected, err := s.repository.ExpectedPayment(ctx, callback.CheckoutID)
 	if err != nil {
-		_ = s.repository.CompleteCallback(ctx, callback.EventID, "unmatched")
 		return fmt.Errorf("finding expected payment: %w", err)
 	}
 	actual, err := s.gateway.GetPaymentState(ctx, callback.CheckoutID)

@@ -246,9 +246,10 @@ KailoPay-Event-Id
 KailoPay-Signature: v1=<hex HMAC-SHA256>
 ```
 
-The signing input is the timestamp, a period, and the exact raw JSON body. The
-consumer compares the HMAC with constant-time comparison and rejects an old
-timestamp before processing the event.
+The signing input is the Unix timestamp, a period, the `KailoPay-Event-Id`,
+another period, and then the exact raw JSON body bytes. The consumer compares
+the HMAC with constant-time comparison and rejects an old timestamp before
+processing the event.
 
 ## Handle common states
 

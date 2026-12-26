@@ -173,8 +173,9 @@ KailoPay-Event-Type: order.completed
 KailoPay-Api-Version: 2026-08-01
 ```
 
-The signature input is `<timestamp>.<exact_raw_request_body>` and is signed
-with the endpoint secret. Delivery is at-least-once; consumers must verify the
+The signature input is the UTF-8 prefix `<unix_timestamp_seconds>.<KailoPay-Event-Id>.`
+concatenated with the exact raw JSON body bytes, then HMAC-SHA256 with the
+endpoint secret. Delivery is at-least-once; consumers must verify the
 timestamp, compare the HMAC in constant time, return `2xx` quickly, and
 deduplicate by `KailoPay-Event-Id`. Network errors, `408`, `409`, `425`, `429`,
 and `5xx` are retried within the configured attempt limit. Other `4xx` and

@@ -72,11 +72,14 @@ KailoPay-Api-Version: 2026-08-01
 Content-Type: application/json
 ```
 
-Canonical signed bytes:
+Canonical signed bytes (UTF-8 string prefix plus exact raw JSON body bytes):
 
 ```text
-<timestamp>.<exact_raw_request_body>
+<unix_timestamp_seconds>.<event_id>.
 ```
+
+followed immediately by the exact raw request body bytes (no extra delimiter
+before the JSON).
 
 Consumer verification:
 

@@ -119,9 +119,10 @@ exchange activity, and webhook delivery health.
 All dashboard figures are sandbox estimates. The default policy is
 `sandbox-zero-fee-v1`, so revenue values are recorded as zero unless a future
 fee policy explicitly changes them; simulated payouts never represent a bank
-settlement. Webhook consumers must verify the raw request body using
-`KailoPay-Timestamp`, `KailoPay-Event-Id`, and the `v1=` HMAC-SHA256 value in
-`KailoPay-Signature`, then deduplicate by event ID.
+settlement. Webhook consumers must verify deliveries using `KailoPay-Timestamp`,
+`KailoPay-Event-Id`, and the `v1=` HMAC-SHA256 value in `KailoPay-Signature`
+over `<timestamp>.<event_id>.` plus the exact raw body bytes, then deduplicate
+by event ID.
 
 ## Design invariants
 
