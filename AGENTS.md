@@ -251,3 +251,18 @@ diff. Do not add or upgrade dependencies without explaining the need.
 - Do not silently resolve a documented Phase 0 decision, such as the selected
   payment provider, Go version, migration tool, router, or PostgreSQL driver.
   Record the decision first.
+
+## Agent skills
+
+### Issue tracker
+
+GitHub Issues on `kailopay/kailo-be` (use `gh`). See `docs/agents/issue-tracker.md`.
+
+### Domain docs
+
+Single-context layout: `GLOSSARY.md` (when present) and `docs/adr/`. See
+`docs/agents/domain.md`.
+
+Matt Pocock engineering skills (`to-tickets`, `setup-matt-pocock-skills`) live under
+`.agents/skills/`. In Agent chat, type `/to-tickets` to split a spec or thread into
+tracer-bullet tickets with blocking edges.
