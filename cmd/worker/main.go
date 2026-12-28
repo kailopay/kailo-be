@@ -294,19 +294,7 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("creating webhook delivery service: %w", err)
 	}
-	paymentWatcher := depositWatcherFunc(func(ctx context.Context, account string, limit int) ([]usecase.ObservedPayment, error) {
-		observed, err := network.RecentPayments(ctx, account, limit)
-		if err != nil {
-			return nil, err
-		}
-		converted := make([]usecase.ObservedPayment, 0, len(observed))
-		for _, payment := range observed {
-			converted = append(converted, usecase.ObservedPayment{TransactionHash: payment.TransactionHash,
-				From: payment.From, To: payment.To, AssetCode: payment.AssetCode, AssetIssuer: payment.AssetIssuer,
-				Amount: payment.Amount, Memo: payment.Memo, LedgerAt: payment.LedgerAt})
-		}
-		return converted, nil
-	})
+	paymentWatcher := stellarDepositWatcher{client: network}
 	scanner := usecase.DepositScanner{Candidates: offrampRepo, Expiry: offrampRepo, Payments: paymentWatcher, Repository: offrampRepo}
 
 	workerID, err := platform.NewID()
@@ -324,7 +312,11 @@ func run(ctx context.Context) error {
 		if err != nil {
 			return false, err
 		}
-		return true, retireWorker.RunOnce(ctx, job.IntentID)
+		if err := retireWorker.RunOnce(ctx, job.IntentID); err != nil {
+			_ = settlementStore.RecordOutboxFailure(ctx, job.OutboxID, time.Now().UTC().Add(cfg.Week1.Worker.RetryDelay), err.Error())
+			return true, err
+		}
+		return true, nil
 	}
 	runPayout := func() (bool, error) {
 		if payoutWorker.Mode == usecase.SandboxPayoutDisabled {
@@ -338,7 +330,11 @@ func run(ctx context.Context) error {
 		if err != nil {
 			return false, err
 		}
-		return true, payoutWorker.RunOnce(ctx, job)
+		if err := payoutWorker.RunOnce(ctx, job); err != nil {
+			_ = settlementStore.RecordOutboxFailure(ctx, job.OutboxID, time.Now().UTC().Add(cfg.Week1.Worker.RetryDelay), err.Error())
+			return true, err
+		}
+		return true, nil
 	}
 	runWebhook := func() (bool, error) {
 		job, err := settlementStore.LeaseOutbox(ctx, "webhook.deliver", workerID, time.Now().UTC(),
@@ -349,9 +345,13 @@ func run(ctx context.Context) error {
 		if err != nil {
 			return false, err
 		}
-		return true, webhookDeliveryService.RunOnce(ctx, usecase.WebhookDeliveryJob{
+		if err := webhookDeliveryService.RunOnce(ctx, usecase.WebhookDeliveryJob{
 			OutboxID: job.OutboxID, EventID: job.IntentID, WorkerID: workerID,
-		})
+		}); err != nil {
+			_ = settlementStore.RecordOutboxFailure(ctx, job.OutboxID, time.Now().UTC().Add(cfg.Week1.Worker.RetryDelay), err.Error())
+			return true, err
+		}
+		return true, nil
 	}
 	drain := map[string]func() (bool, error){
 		"stellar.settle_onramp":    runSettlement,
@@ -372,6 +372,11 @@ func run(ctx context.Context) error {
 				logger.ErrorContext(ctx, "releasing expired reservations failed", slog.Any("error", sweepErr))
 			} else if released > 0 {
 				logger.InfoContext(ctx, "released expired treasury reservations", slog.Int("released", released))
+			}
+			if exhausted, exhaustErr := settlementStore.SweepExhaustedOutbox(ctx, time.Now().UTC()); exhaustErr != nil && ctx.Err() == nil {
+				logger.ErrorContext(ctx, "dead-lettering exhausted outbox jobs failed", slog.Any("error", exhaustErr))
+			} else if exhausted > 0 {
+				logger.InfoContext(ctx, "dead-lettered exhausted outbox jobs", slog.Int("count", exhausted))
 			}
 			lastSweep = time.Now()
 		}
@@ -457,10 +462,34 @@ func webhookPayloadDecoder(payload []byte) (usecase.Job, error) {
 	return usecase.Job{IntentID: decoded.EventID}, nil
 }
 
-// depositWatcherFunc adapts the stellar adapter's observation type to the
-// usecase-owned DepositWatcher port.
-type depositWatcherFunc func(ctx context.Context, account string, limit int) ([]usecase.ObservedPayment, error)
+// stellarDepositWatcher adapts Horizon payment history to the usecase ports,
+// including cursor continuation so scans are not limited to the newest window.
+type stellarDepositWatcher struct {
+	client *stellaradapter.Client
+}
 
-func (f depositWatcherFunc) RecentPayments(ctx context.Context, account string, limit int) ([]usecase.ObservedPayment, error) {
-	return f(ctx, account, limit)
+func (w stellarDepositWatcher) RecentPayments(ctx context.Context, account string, limit int) ([]usecase.ObservedPayment, error) {
+	observed, err := w.client.RecentPayments(ctx, account, limit)
+	if err != nil {
+		return nil, err
+	}
+	return convertObservedPayments(observed), nil
+}
+
+func (w stellarDepositWatcher) RecentPaymentsAfter(ctx context.Context, account, cursor string, limit int) ([]usecase.ObservedPayment, string, error) {
+	observed, next, err := w.client.RecentPaymentsAfter(ctx, account, cursor, limit)
+	if err != nil {
+		return nil, cursor, err
+	}
+	return convertObservedPayments(observed), next, nil
+}
+
+func convertObservedPayments(observed []stellaradapter.ObservedPayment) []usecase.ObservedPayment {
+	converted := make([]usecase.ObservedPayment, 0, len(observed))
+	for _, payment := range observed {
+		converted = append(converted, usecase.ObservedPayment{TransactionHash: payment.TransactionHash,
+			From: payment.From, To: payment.To, AssetCode: payment.AssetCode, AssetIssuer: payment.AssetIssuer,
+			Amount: payment.Amount, Memo: payment.Memo, LedgerAt: payment.LedgerAt})
+	}
+	return converted
 }

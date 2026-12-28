@@ -11,7 +11,7 @@ if the API is not running at `http://localhost:8080`.
 ## Recommended run order
 
 1. Run **Register**. If Gmail is enabled, open the branded verification email.
-   Otherwise, copy the verification link from the API or worker output.
+   Console delivery logs a redacted link and does not print the token.
 2. Copy the verification token into `email_token`, then run **Verify email** and
    **Login**.
 3. Run **Persona KYC → Start or resume Persona inquiry**.

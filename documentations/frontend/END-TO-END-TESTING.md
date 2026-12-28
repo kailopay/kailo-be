@@ -279,8 +279,9 @@ Content-Type: application/json
 
 Expect 201.
 
-The default local email sender prints the verification link and token in the
-backend terminal. Copy the token into the frontend route:
+The default console email sender logs the recipient and a redacted link.
+Single-use tokens are not printed. Use Gmail delivery, or a test-only token
+source that does not depend on application logs, then open the frontend route:
 
 ~~~text
 http://localhost:3001/auth/verify-email?token=<token>
@@ -329,7 +330,7 @@ The frontend flow is:
 
 1. Open /register.
 2. Register the account.
-3. Open the verification link from the backend terminal.
+3. Open the verification link delivered by Gmail. Console logs redact the token.
 4. Open /login.
 5. Confirm that the dashboard loads after login.
 

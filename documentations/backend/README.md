@@ -121,7 +121,8 @@ All dashboard figures are sandbox estimates. The default policy is
 fee policy explicitly changes them; simulated payouts never represent a bank
 settlement. Webhook consumers must verify the raw request body using
 `KailoPay-Timestamp`, `KailoPay-Event-Id`, and the `v1=` HMAC-SHA256 value in
-`KailoPay-Signature`, then deduplicate by event ID.
+`KailoPay-Signature` over `timestamp.event_id.raw_body`, then deduplicate by
+event ID.
 
 ## Design invariants
 
@@ -169,4 +170,4 @@ The backend implements email + password and optional Google authentication:
 - `POST /auth/email/verify` and `POST /auth/email/resend` complete or re-issue verification; `POST /auth/password/forgot`, `POST /auth/password/reset`, and protected `POST /auth/password/change` cover password recovery.
 - `POST /auth/logout` revokes and clears the local session; `GET /auth/me` returns the authenticated user and requires the `kailopay_session` cookie.
 
-Provider tokens never reach the browser. Local sessions are opaque, HTTP-only, SameSite=Lax cookies backed by PostgreSQL. Verification and reset links are single-use hashed tokens; the API encrypts their email jobs into the transactional outbox and the worker delivers them asynchronously. The console provider logs links by default, while `EMAIL_PROVIDER=gmail` sends them through Gmail SMTP using `GMAIL_USERNAME` and a Google App Password. Configure `.env` using [.env.example](../../.env.example); the checked-in contract is [openapi/openapi.yaml](../../openapi/openapi.yaml). It documents the Week 2 Persona KYC gate, API keys, on/off-ramps, SEP-24, anchor discovery, and developer webhook management. When the API is running, the same contract is rendered through Swagger UI at `http://localhost:8080/docs/`. Run `go run ./cmd/migrate` to apply the versioned schema.
+Provider tokens never reach the browser. Local sessions are opaque, HTTP-only, SameSite=Lax cookies backed by PostgreSQL. Verification and reset links are single-use hashed tokens; the API encrypts their email jobs into the transactional outbox and the worker delivers them asynchronously. The console provider logs the recipient and a redacted link by default, while `EMAIL_PROVIDER=gmail` sends them through Gmail SMTP using `GMAIL_USERNAME` and a Google App Password. Configure `.env` using [.env.example](../../.env.example); the checked-in contract is [openapi/openapi.yaml](../../openapi/openapi.yaml). It documents the Week 2 Persona KYC gate, API keys, on/off-ramps, SEP-24, anchor discovery, and developer webhook management. When the API is running, the same contract is rendered through Swagger UI at `http://localhost:8080/docs/`. Run `go run ./cmd/migrate` to apply the versioned schema.

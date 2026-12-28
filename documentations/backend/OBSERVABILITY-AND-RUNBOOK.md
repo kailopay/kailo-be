@@ -171,6 +171,8 @@ Never print the full environment or database URL during diagnosis.
 
 Do not manually create an unrelated Stellar transfer as a shortcut; it breaks auditability and can duplicate settlement.
 
+If settlement exhausts its attempt budget, the outbox row is dead-lettered (`last_error` starts with `dead_letter:`) and a paid on-ramp moves to `stellar_failed`. The treasury reservation stays `reserved`. Before refund, retry, or explicit release, query Stellar for any persisted hash and confirm the transfer did not succeed. Replay a dead-lettered outbox row with `RequeueDeadLetter` only after that check. Unpaid `created`/`payment_pending` expiry still releases inventory.
+
 ## 9. Runbook: asset received but withdrawal incomplete
 
 1. Verify the confirmed deposit transaction matches asset, amount, destination, memo/order, and testnet.
@@ -194,7 +196,7 @@ Do not manually create an unrelated Stellar transfer as a shortcut; it breaks au
 - Inspect attempt status, HTTP code, duration, and safe error.
 - Respect retry policy; do not retry permanent `4xx` blindly.
 - For manual replay, retain the same public event ID and add an attempt.
-- Ask consumer to verify signature using raw body/timestamp and deduplicate by event ID.
+- Ask consumer to verify signature using `timestamp.event_id.raw_body` and deduplicate by event ID.
 
 ## 12. Runbook: suspected secret exposure
 

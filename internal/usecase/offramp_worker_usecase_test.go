@@ -2,6 +2,7 @@ package usecase
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -137,6 +138,81 @@ func TestDepositScannerRequiresTransactionHashAndKeepsMismatchCorrelation(t *tes
 	}
 	if len(sink.reconciliations) != 1 || sink.reconciliations[0].orderID != "order-mismatch" || sink.reconciliations[0].hash != "hash-mismatch" {
 		t.Fatalf("reconciliations=%+v, want mismatch order and hash recorded for reconciliation", sink.reconciliations)
+	}
+}
+
+func TestDepositScannerRejectsInexactAmount(t *testing.T) {
+	account := "GDEPOSIT"
+	candidates := &depositScanSourceFake{candidates: []OrderView{
+		{ID: "order-under", AssetCode: KXLMAssetCode, AssetIssuer: "GISSUER", AssetAmount: entity.Stroops(40_000_000)},
+	}}
+	payments := &depositPaymentsFake{payments: []ObservedPayment{
+		{TransactionHash: "hash-under", To: account, AssetCode: KXLMAssetCode, AssetIssuer: "GISSUER", Amount: entity.Stroops(38_000_000), Memo: OfframpDepositMemo("order-under"), LedgerAt: time.Now()},
+	}}
+	sink := &depositSinkFake{}
+	scanner := DepositScanner{Candidates: candidates, Payments: payments, Repository: sink}
+
+	matched, err := scanner.ScanDeposits(context.Background(), account, time.Now())
+	if err != nil {
+		t.Fatalf("ScanDeposits() error = %v", err)
+	}
+	if matched != 0 || len(sink.received) != 0 {
+		t.Fatalf("matched=%d received=%v, want inexact deposit rejected", matched, sink.received)
+	}
+	if len(sink.reconciliations) != 1 || sink.reconciliations[0].orderID != "order-under" {
+		t.Fatalf("reconciliations=%+v, want under-deposit recorded", sink.reconciliations)
+	}
+}
+
+type depositPagerFake struct {
+	pages map[string][]ObservedPayment
+	next  map[string]string
+	calls []string
+}
+
+func (f *depositPagerFake) RecentPayments(context.Context, string, int) ([]ObservedPayment, error) {
+	return nil, errors.New("newest-N scan must not run when cursor paging is available")
+}
+
+func (f *depositPagerFake) RecentPaymentsAfter(_ context.Context, _ string, cursor string, _ int) ([]ObservedPayment, string, error) {
+	f.calls = append(f.calls, cursor)
+	return f.pages[cursor], f.next[cursor], nil
+}
+
+func TestDepositScannerPagesAfterStoredCursor(t *testing.T) {
+	account := "GDEPOSIT"
+	candidates := &depositScanSourceFake{
+		cursor: "cursor-1",
+		candidates: []OrderView{
+			{ID: "order-page-2", AssetCode: KXLMAssetCode, AssetIssuer: "GISSUER", AssetAmount: entity.Stroops(40_000_000)},
+		},
+	}
+	pageOne := make([]ObservedPayment, depositScanPageSize)
+	for i := range pageOne {
+		pageOne[i] = ObservedPayment{TransactionHash: "hash-page-1", To: account, AssetCode: KXLMAssetCode, AssetIssuer: "GISSUER", Amount: entity.Stroops(1), Memo: "unrelated", LedgerAt: time.Now()}
+	}
+	pager := &depositPagerFake{
+		pages: map[string][]ObservedPayment{
+			"cursor-1": pageOne,
+			"cursor-2": {{TransactionHash: "hash-page-2", To: account, AssetCode: KXLMAssetCode, AssetIssuer: "GISSUER", Amount: entity.Stroops(40_000_000), Memo: OfframpDepositMemo("order-page-2"), LedgerAt: time.Now()}},
+		},
+		next: map[string]string{"cursor-1": "cursor-2", "cursor-2": "cursor-3"},
+	}
+	sink := &depositSinkFake{}
+	scanner := DepositScanner{Candidates: candidates, Payments: pager, Repository: sink}
+
+	matched, err := scanner.ScanDeposits(context.Background(), account, time.Now())
+	if err != nil {
+		t.Fatalf("ScanDeposits() error = %v", err)
+	}
+	if matched != 1 || len(sink.received) != 1 || sink.received[0] != "order-page-2" {
+		t.Fatalf("matched=%d received=%v, want second-page deposit", matched, sink.received)
+	}
+	if candidates.cursor != "cursor-3" {
+		t.Fatalf("cursor = %q, want cursor-3", candidates.cursor)
+	}
+	if len(pager.calls) < 2 || pager.calls[0] != "cursor-1" || pager.calls[1] != "cursor-2" {
+		t.Fatalf("pager calls = %v, want cursor-1 then cursor-2", pager.calls)
 	}
 }
 

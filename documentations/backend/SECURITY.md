@@ -72,7 +72,7 @@ Recommended format: `pk_test_<public_id>_<random_secret>`.
 - The browser receives only the KailoPay local session cookie. Google provider tokens remain inside the backend callback exchange and are discarded.
 - Local sessions use an eight-hour absolute lifetime, thirty-minute idle timeout, logout revocation, disabled-user checks, `SameSite=Lax`, `HttpOnly`, and `Secure` outside local development.
 - Forgot-password requests return the same accepted response regardless of account existence; the local backend owns password-reset token validation.
-- Email-verification and password-reset tokens are high-entropy, single-use, stored only as HMAC hashes, and delivered through the configured console or Gmail adapter.
+- Email-verification and password-reset tokens are high-entropy, single-use, stored only as HMAC hashes, and delivered through the configured console or Gmail adapter. Console delivery logs the recipient and a redacted link; query tokens are not written to logs.
 - Profile avatars accept only bounded JPEG, PNG, or WebP bytes, use server-generated object keys, stay in a private MinIO bucket, and are streamed only after local-session authorization.
 - Developer Mode and direct `owner_user_id` checks are enforced before developer-session configuration actions.
 - Approved Persona KYC is enforced before API-key creation and order creation;

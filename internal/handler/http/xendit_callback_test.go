@@ -45,6 +45,8 @@ func TestXenditCallbackHandlerMapsAuthAndMalformedErrors(t *testing.T) {
 	}{
 		{name: "auth", err: usecase.ErrInvalidCallback, status: http.StatusUnauthorized},
 		{name: "malformed", err: usecase.ErrUnsupportedCallback, status: http.StatusBadRequest},
+		{name: "missing checkout retry", err: usecase.ErrOrderNotFound, status: http.StatusServiceUnavailable},
+		{name: "mismatch retained", err: usecase.ErrPaymentMismatch, status: http.StatusOK},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

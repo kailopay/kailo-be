@@ -229,9 +229,10 @@ func (r *OfframpRepository) RecordAssetReceived(ctx context.Context, orderID str
 		if err != nil {
 			return err
 		}
+		observedAmount := payment.Amount.String()
 		deposit := entity.StellarTransaction{ID: intentRowID, OrderID: order.ID,
 			IntentID: "stellar-offramp-deposit-" + payment.TransactionHash[:min(24, len(payment.TransactionHash))],
-			Purpose:  "deposit", Network: order.Network, AssetCode: order.AssetCode, AssetIssuer: order.AssetIssuer, Amount: order.AssetAmount,
+			Purpose:  "deposit", Network: order.Network, AssetCode: order.AssetCode, AssetIssuer: order.AssetIssuer, Amount: observedAmount,
 			Source: strPtr(payment.From), Destination: order.StellarSource,
 			Memo: order.StellarMemo, TransactionHash: strPtr(payment.TransactionHash),
 			Status: "confirmed", LedgerAt: &payment.LedgerAt, AttemptCount: 1,
@@ -254,7 +255,7 @@ func (r *OfframpRepository) RecordAssetReceived(ctx context.Context, orderID str
 		}
 		retirement := entity.StellarTransaction{ID: retirementID, OrderID: order.ID,
 			IntentID: "stellar-retire-" + order.ID, Purpose: "retirement", Network: order.Network,
-			AssetCode: order.AssetCode, AssetIssuer: order.AssetIssuer, Amount: order.AssetAmount,
+			AssetCode: order.AssetCode, AssetIssuer: order.AssetIssuer, Amount: observedAmount,
 			Source: strPtr(order.AssetIssuer), Destination: order.StellarSource, Memo: order.StellarMemo,
 			Status: "pending", CreatedAt: now, UpdatedAt: now}
 		if err := tx.Create(&retirement).Error; err != nil {
@@ -285,22 +286,13 @@ func validateObservedDeposit(order entity.OrderRecord, payment usecase.ObservedP
 		payment.Memo != *order.StellarMemo || payment.LedgerAt.IsZero() {
 		return errInvalidDepositPayment
 	}
-	if !amountWithinSEP24Tolerance(payment.Amount, entity.Stroops(order.AssetAmountStroops)) {
+	if payment.Amount != entity.Stroops(order.AssetAmountStroops) {
 		return errInvalidDepositPayment
 	}
 	if order.ExpiresAt != nil && payment.LedgerAt.After(*order.ExpiresAt) {
 		return errInvalidDepositPayment
 	}
 	return nil
-}
-
-func amountWithinSEP24Tolerance(actual, expected entity.Stroops) bool {
-	if actual <= 0 || expected <= 0 {
-		return false
-	}
-	lower := (int64(expected) * 90) / 100
-	upper := (int64(expected) * 110) / 100
-	return int64(actual) >= lower && int64(actual) <= upper
 }
 
 // RecordDepositReconciliation records a correlated but mismatched/dust deposit
@@ -591,6 +583,17 @@ func (r *OfframpRepository) CompleteSandboxPayout(ctx context.Context, orderID, 
 		}
 		if entity.OrderStatus(order.Status) != entity.OrderStatusWithdrawalProcessing && entity.OrderStatus(order.Status) != entity.OrderStatusCompleted {
 			return entity.ErrInvalidOrderState
+		}
+		var deposit entity.StellarTransaction
+		if err := tx.Where("order_id = ? AND purpose = ? AND status = ?", order.ID, "deposit", "confirmed").First(&deposit).Error; err != nil {
+			return fmt.Errorf("loading verified deposit for payout: %w", err)
+		}
+		depositAmount, err := parseStroops(deposit.Amount)
+		if err != nil {
+			return fmt.Errorf("parsing verified deposit amount: %w", err)
+		}
+		if depositAmount != entity.Stroops(order.AssetAmountStroops) {
+			return errInvalidDepositPayment
 		}
 
 		var payout entity.OfframpPayout

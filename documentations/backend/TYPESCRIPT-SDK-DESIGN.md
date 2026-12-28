@@ -107,7 +107,7 @@ Do not expose raw response bodies containing unexpected sensitive data. Preserve
 1. Accept the exact raw request body as bytes/string, not parsed/re-serialized JSON.
 2. Read the documented timestamp and versioned signature headers.
 3. Reject timestamps outside the configured/documented tolerance.
-4. Compute HMAC-SHA256 over `<timestamp>.<raw_body>`.
+4. Compute HMAC-SHA256 over `<timestamp>.<event_id>.<raw_body>`.
 5. Compare signatures in constant time.
 6. Return the parsed typed event only after successful verification, or return verified bytes/event separately according to the final API.
 

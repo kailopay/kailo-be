@@ -134,6 +134,7 @@ func (s *SettlementUsecase) RunOnce(ctx context.Context, workerID string) (bool,
 	}
 	intent, err := s.repository.LoadIntent(ctx, job.IntentID)
 	if err != nil {
+		_ = s.repository.RetryLater(ctx, job.IntentID, now.Add(s.config.RetryDelay), "loading settlement intent failed")
 		return true, fmt.Errorf("loading settlement intent: %w", err)
 	}
 	if intent.TransactionHash != "" {
@@ -154,9 +155,11 @@ func (s *SettlementUsecase) RunOnce(ctx context.Context, workerID string) (bool,
 		return true, fmt.Errorf("building Stellar transaction: %w", err)
 	}
 	if built.Hash == "" || built.Envelope == "" {
+		_ = s.repository.RetryLater(ctx, intent.IntentID, now.Add(s.config.RetryDelay), "incomplete Stellar transaction")
 		return true, errors.New("Stellar adapter returned incomplete transaction")
 	}
 	if err := s.repository.MarkSubmitted(ctx, intent.IntentID, built.Hash, now); err != nil {
+		_ = s.repository.RetryLater(ctx, intent.IntentID, now.Add(s.config.RetryDelay), "persisting transaction hash failed")
 		return true, fmt.Errorf("persisting Stellar transaction hash: %w", err)
 	}
 	submission, err := s.network.Submit(ctx, built)

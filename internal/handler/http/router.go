@@ -32,6 +32,16 @@ type routerOptions struct {
 	xenditCallback        *XenditCallbackHandler
 	ops                   *OpsHandler
 	requireOperator       gin.HandlerFunc
+	trustedProxies        []string
+}
+
+// WithTrustedProxies configures which reverse proxies may supply client IP and
+// forwarded protocol headers. An empty list trusts no proxy.
+func WithTrustedProxies(proxies []string) RouterOption {
+	return func(options *routerOptions) error {
+		options.trustedProxies = append([]string(nil), proxies...)
+		return nil
+	}
 }
 
 // WithOps mounts operator-only custody reconciliation behind a static bearer
@@ -237,11 +247,14 @@ func NewRouter(logger *slog.Logger, health *HealthHandler, authHandler *AuthHand
 	callbackLimiter := middleware.RateLimit(120, time.Minute, clientKey)
 
 	router := gin.New()
+	if err := router.SetTrustedProxies(configured.trustedProxies); err != nil {
+		return nil, err
+	}
 	router.Use(
 		middleware.RequestID(),
 		middleware.Recovery(logger),
 		middleware.Logging(logger),
-		middleware.SecurityHeaders(),
+		middleware.SecurityHeaders(configured.trustedProxies),
 		middleware.RequireFetchMetadata(),
 		protocolCORS,
 	)

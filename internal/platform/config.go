@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	stdmail "net/mail"
 	"net/url"
 	"os"
@@ -42,6 +43,7 @@ type AppConfig struct {
 type HTTPConfig struct {
 	Address           string
 	AllowedOrigins    []string
+	TrustedProxies    []string
 	ReadHeaderTimeout time.Duration
 	ReadTimeout       time.Duration
 	WriteTimeout      time.Duration
@@ -204,6 +206,7 @@ func Load() (Config, error) {
 		HTTP: HTTPConfig{
 			Address:           v.GetString("http.address"),
 			AllowedOrigins:    splitAllowedOrigins(v.GetString("http.allowed_origins")),
+			TrustedProxies:    splitAllowedOrigins(v.GetString("http.trusted_proxies")),
 			ReadHeaderTimeout: v.GetDuration("http.read_header_timeout"),
 			ReadTimeout:       v.GetDuration("http.read_timeout"),
 			WriteTimeout:      v.GetDuration("http.write_timeout"),
@@ -588,8 +591,26 @@ func (c PersonaConfig) Validate(environment string) error {
 }
 
 func (c HTTPConfig) Validate(environment string) error {
-	_, err := normalizeAllowedOrigins(c.AllowedOrigins, environment)
-	return err
+	if _, err := normalizeAllowedOrigins(c.AllowedOrigins, environment); err != nil {
+		return err
+	}
+	return validateTrustedProxies(c.TrustedProxies)
+}
+
+func validateTrustedProxies(proxies []string) error {
+	for _, proxy := range proxies {
+		proxy = strings.TrimSpace(proxy)
+		if proxy == "" {
+			continue
+		}
+		if net.ParseIP(proxy) != nil {
+			continue
+		}
+		if _, _, err := net.ParseCIDR(proxy); err != nil {
+			return fmt.Errorf("http.trusted_proxies entry %q is not an IP or CIDR", proxy)
+		}
+	}
+	return nil
 }
 
 func (c EmailConfig) Validate() error {
@@ -814,6 +835,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("http.idle_timeout", 60*time.Second)
 	v.SetDefault("http.shutdown_timeout", 10*time.Second)
 	v.SetDefault("http.allowed_origins", "http://localhost:3000,http://localhost:3001")
+	v.SetDefault("http.trusted_proxies", "")
 	v.SetDefault("health.check_timeout", 2*time.Second)
 	v.SetDefault("database.max_open_conns", 10)
 	v.SetDefault("database.max_idle_conns", 5)
@@ -900,6 +922,7 @@ func environmentBindings() map[string]string {
 		"http.idle_timeout":                        "HTTP_IDLE_TIMEOUT",
 		"http.shutdown_timeout":                    "HTTP_SHUTDOWN_TIMEOUT",
 		"http.allowed_origins":                     "HTTP_ALLOWED_ORIGINS",
+		"http.trusted_proxies":                     "HTTP_TRUSTED_PROXIES",
 		"health.check_timeout":                     "HEALTH_CHECK_TIMEOUT",
 		"database.dsn":                             "DATABASE_DSN",
 		"database.max_open_conns":                  "DATABASE_MAX_OPEN_CONNS",

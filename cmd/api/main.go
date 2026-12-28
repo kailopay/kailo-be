@@ -443,6 +443,7 @@ func run(ctx context.Context) error {
 	callbackHandler := httpapi.NewXenditCallbackHandler(callbackService, appLogger)
 	orderPrincipalMiddleware := middleware.RequireOrderPrincipal(apiKeyService, authService, cfg.Auth.CookieName, cfg.HTTP.AllowedOrigins)
 	routerOptions := []httpapi.RouterOption{
+		httpapi.WithTrustedProxies(cfg.HTTP.TrustedProxies),
 		httpapi.WithAPIKeys(apiKeyHandler), httpapi.WithKYC(kycHandler),
 		httpapi.WithDeveloperMode(apiKeyService),
 		httpapi.WithOnramp(onrampHandler, orderPrincipalMiddleware),

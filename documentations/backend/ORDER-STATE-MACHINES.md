@@ -59,6 +59,8 @@ stateDiagram-v2
 | `stellar_processing` | Settlement confirmed | Transaction hash and successful network result recorded | `completed` | Stellar transaction hash |
 | `stellar_processing` | Settlement failed | Permanent result established after network reconciliation | `stellar_failed` | Attempts and final safe error |
 
+`stellar_failed` keeps the paid-order treasury reservation held. An operator refunds the customer, retries the existing settlement intent after proving no successful prior transfer, or explicitly releases inventory. Settlement outbox dead-letter uses the same `stellar_failed` hold.
+
 Late payment after expiry is an exception requiring reconciliation. It must not silently issue assets; record it for manual sandbox resolution and disclose it in the runbook.
 
 ## 3. Off-ramp state machine

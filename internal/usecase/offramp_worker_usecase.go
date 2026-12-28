@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"strings"
 	"time"
-
-	"github.com/febry3/kailopay-be/internal/entity"
 )
 
 // ErrRetirementHashAlreadySaved indicates another worker persisted a
@@ -68,37 +66,80 @@ func (s DepositScanner) ExpireDeposits(ctx context.Context, now time.Time) (int,
 	return expired, nil
 }
 
-// ScanDeposits checks recent payments to the deposit account and matches them
-// to pending off-ramp orders by memo (indexed lookup). Matching requires exact
-// asset/issuer/memo/destination and an amount within SEP-24 +/-10% tolerance.
-// Correlated-but-mismatched payments are recorded for reconciliation and do not
-// invalidate the order. Per-order errors are collected so one bad candidate does
-// not halt the batch.
+// DepositWatcherPage pages Horizon payments after a stored cursor so a scan
+// cannot miss deposits that arrived outside the newest payment window.
 type DepositWatcherPage interface {
 	RecentPaymentsAfter(ctx context.Context, account, cursor string, limit int) ([]ObservedPayment, string, error)
 }
 
+const depositScanPageSize = 200
+const depositScanMaxPages = 20
+
+// ScanDeposits checks payments to the deposit account and matches them to
+// pending off-ramp orders by memo. Matching requires the exact quoted stroop
+// amount plus asset, issuer, memo, and destination. Correlated mismatches are
+// recorded for reconciliation and leave the order pending. Per-order errors
+// are collected so one bad candidate does not halt the batch. The scan cursor
+// advances only after a page is processed without persistence errors.
 func (s DepositScanner) ScanDeposits(ctx context.Context, depositAccount string, now time.Time) (int, error) {
-	var (
-		payments   []ObservedPayment
-		err        error
-		nextCursor string
-	)
-	cursor := ""
-	if s.Candidates != nil {
-		cursor, _ = s.Candidates.GetDepositScanCursor(ctx, depositAccount)
-	}
-	if pager, ok := s.Payments.(DepositWatcherPage); ok {
-		payments, nextCursor, err = pager.RecentPaymentsAfter(ctx, depositAccount, cursor, 200)
-	} else {
-		payments, err = s.Payments.RecentPayments(ctx, depositAccount, 200)
-	}
-	if err != nil {
-		return 0, fmt.Errorf("reading recent payments: %w", err)
-	}
 	matched := 0
 	var errs []error
 	seenOrders := map[string]bool{}
+	pager, paged := s.Payments.(DepositWatcherPage)
+	cursor := ""
+	if paged && s.Candidates != nil {
+		loaded, err := s.Candidates.GetDepositScanCursor(ctx, depositAccount)
+		if err != nil {
+			return 0, fmt.Errorf("loading deposit scan cursor: %w", err)
+		}
+		cursor = loaded
+	}
+	pages := 1
+	if paged {
+		pages = depositScanMaxPages
+	}
+	for page := 0; page < pages; page++ {
+		var (
+			payments   []ObservedPayment
+			nextCursor string
+			err        error
+		)
+		if paged {
+			payments, nextCursor, err = pager.RecentPaymentsAfter(ctx, depositAccount, cursor, depositScanPageSize)
+		} else {
+			payments, err = s.Payments.RecentPayments(ctx, depositAccount, depositScanPageSize)
+		}
+		if err != nil {
+			return matched, fmt.Errorf("reading recent payments: %w", err)
+		}
+		pageErrs := s.matchDepositPage(ctx, depositAccount, payments, seenOrders, &matched)
+		if len(pageErrs) > 0 {
+			errs = append(errs, pageErrs...)
+			break
+		}
+		previousCursor := cursor
+		if paged && nextCursor != "" && nextCursor != previousCursor && s.Candidates != nil {
+			if err := s.Candidates.SaveDepositScanCursor(ctx, depositAccount, nextCursor); err != nil {
+				errs = append(errs, fmt.Errorf("saving deposit scan cursor: %w", err))
+				break
+			}
+			cursor = nextCursor
+		}
+		// Horizon page length is counted before non-payment records are dropped,
+		// so a short filtered page is not end-of-history. Keep paging while the
+		// cursor advances, up to depositScanMaxPages.
+		if !paged || nextCursor == "" || nextCursor == previousCursor {
+			break
+		}
+	}
+	if len(errs) > 0 {
+		return matched, errors.Join(errs...)
+	}
+	return matched, nil
+}
+
+func (s DepositScanner) matchDepositPage(ctx context.Context, depositAccount string, payments []ObservedPayment, seenOrders map[string]bool, matched *int) []error {
+	var errs []error
 	for _, payment := range payments {
 		if payment.To != depositAccount || payment.TransactionHash == "" || payment.LedgerAt.IsZero() || payment.Amount <= 0 || strings.TrimSpace(payment.Memo) == "" {
 			continue
@@ -117,8 +158,8 @@ func (s DepositScanner) ScanDeposits(ctx context.Context, depositAccount string,
 			}
 			continue
 		}
-		if !amountWithinSEP24Tolerance(payment.Amount, order.AssetAmount) {
-			if err := s.Repository.RecordDepositReconciliation(ctx, order.ID, payment, "deposit amount outside accepted tolerance"); err != nil {
+		if payment.Amount != order.AssetAmount {
+			if err := s.Repository.RecordDepositReconciliation(ctx, order.ID, payment, "deposit amount does not match the quoted amount"); err != nil {
 				errs = append(errs, fmt.Errorf("recording reconciliation for %s: %w", order.ID, err))
 			}
 			continue
@@ -128,27 +169,9 @@ func (s DepositScanner) ScanDeposits(ctx context.Context, depositAccount string,
 			continue
 		}
 		seenOrders[order.ID] = true
-		matched++
+		*matched++
 	}
-	if nextCursor != "" && s.Candidates != nil {
-		if err := s.Candidates.SaveDepositScanCursor(ctx, depositAccount, nextCursor); err != nil {
-			errs = append(errs, fmt.Errorf("saving deposit scan cursor: %w", err))
-		}
-	}
-	if len(errs) > 0 {
-		return matched, errors.Join(errs...)
-	}
-	return matched, nil
-}
-
-func amountWithinSEP24Tolerance(actual, expected entity.Stroops) bool {
-	if actual <= 0 || expected <= 0 {
-		return false
-	}
-	// SEP-24 allows +/-10% tolerance for withdrawal amounts.
-	lower := (int64(expected) * 90) / 100
-	upper := (int64(expected) * 110) / 100
-	return int64(actual) >= lower && int64(actual) <= upper
+	return errs
 }
 
 // RetireWorker processes retirement intents. Persisted hashes are always

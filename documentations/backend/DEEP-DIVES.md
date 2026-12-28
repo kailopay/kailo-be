@@ -10,8 +10,9 @@ order, reservation, and idempotency record in one transaction; the settlement
 worker then leases an outbox row with `FOR UPDATE SKIP LOCKED`, signs once, and
 persists the transaction hash **before** submitting. If the HTTP call times out,
 the hash is reconciled through Horizon; only a hash that never reached the
-ledger is cleared and rebuilt. Permanent failures release the reservation, and
-expired reservations are swept in bounded batches.
+ledger is cleared and rebuilt. Permanent failures and settlement dead-letters
+move the paid order to `stellar_failed` and keep the reservation held.
+Expired unpaid reservations are swept in bounded batches.
 
 Files: `internal/repository/onramp_repository.go`,
 `internal/usecase/settlement_usecase.go`,
@@ -38,9 +39,10 @@ Tests: `TestWebhookURLPolicyRejectsUnsafeHosts`,
 
 Off-ramp creation persists deterministic deposit instructions (source account,
 memo, expiry) in `asset_pending`. The scanner pages Horizon payments after a
-stored cursor, matches memo and asset/issuer, and records `asset_received`.
-Mismatched assets, dust, and duplicate memos are recorded for reconciliation
-instead of silently crediting an order. Expiry drains pending orders and lets the
+stored cursor, matches memo, asset/issuer, and the exact quoted stroop amount,
+and records `asset_received`. Clawback and payout use that verified deposit
+amount. Mismatched assets, inexact amounts, and duplicate memos are recorded
+for reconciliation instead of silently crediting an order. Expiry drains pending orders and lets the
 retirement worker release or fail deterministically.
 
 Files: `internal/usecase/offramp_usecase.go`,
