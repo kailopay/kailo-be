@@ -38,7 +38,7 @@ func TestRequireFetchMetadataRejectsCrossSiteUnsafeRequests(t *testing.T) {
 func TestSecurityHeadersAddHSTSOnlyOverTLS(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	router.Use(SecurityHeaders())
+	router.Use(SecurityHeaders(nil))
 	router.GET("/x", func(c *gin.Context) { c.Status(http.StatusNoContent) })
 
 	plain := httptest.NewRecorder()
@@ -53,8 +53,54 @@ func TestSecurityHeadersAddHSTSOnlyOverTLS(t *testing.T) {
 	proxied.Header.Set("X-Forwarded-Proto", "https")
 	secure := httptest.NewRecorder()
 	router.ServeHTTP(secure, proxied)
+	if secure.Header().Get("Strict-Transport-Security") != "" {
+		t.Fatal("HSTS set from untrusted forwarded proto")
+	}
+}
+
+func TestSecurityHeadersTrustForwardedProtoFromTrustedProxy(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Use(SecurityHeaders([]string{"192.0.2.10"}))
+	router.GET("/x", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+
+	proxied := httptest.NewRequest(http.MethodGet, "/x", nil)
+	proxied.RemoteAddr = "192.0.2.10:443"
+	proxied.Header.Set("X-Forwarded-Proto", "https")
+	secure := httptest.NewRecorder()
+	router.ServeHTTP(secure, proxied)
 	if secure.Header().Get("Strict-Transport-Security") == "" {
-		t.Fatal("HSTS missing for HTTPS proxy request")
+		t.Fatal("HSTS missing for trusted HTTPS proxy request")
+	}
+}
+
+func TestRateLimitIgnoresForgedForwardedFor(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	if err := router.SetTrustedProxies(nil); err != nil {
+		t.Fatal(err)
+	}
+	router.Use(RateLimit(2, time.Minute, func(c *gin.Context) string { return c.ClientIP() }))
+	router.GET("/x", func(c *gin.Context) { c.Status(http.StatusNoContent) })
+
+	for i := 0; i < 2; i++ {
+		request := httptest.NewRequest(http.MethodGet, "/x", nil)
+		request.RemoteAddr = "203.0.113.10:1234"
+		request.Header.Set("X-Forwarded-For", "198.51.100."+string(rune('1'+i)))
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		if response.Code != http.StatusNoContent {
+			t.Fatalf("request %d status = %d", i, response.Code)
+		}
+	}
+	request := httptest.NewRequest(http.MethodGet, "/x", nil)
+	request.RemoteAddr = "203.0.113.10:1234"
+	request.Header.Set("X-Forwarded-For", "198.51.100.99")
+	request.Header.Set("X-Real-IP", "198.51.100.98")
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	if response.Code != http.StatusTooManyRequests {
+		t.Fatalf("forged forwarding headers bypassed rate limit: status %d", response.Code)
 	}
 }
 

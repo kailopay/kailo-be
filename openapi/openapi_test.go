@@ -43,6 +43,7 @@ func TestDocumentValidatesAuthContract(t *testing.T) {
 		"/v1/developer/wallets/{id}",
 		"/v1/webhook-endpoints",
 		"/v1/webhook-endpoints/{id}",
+		"/v1/webhook-endpoints/{id}/test",
 		"/v1/webhook-deliveries",
 		"/v1/webhook-deliveries/{id}/replay",
 		"/v1/onramps",
@@ -135,8 +136,12 @@ func TestDocumentValidatesAuthContract(t *testing.T) {
 		t.Fatal("POST /v1/webhook-endpoints must document its request and creation response")
 	}
 	webhookEndpointDetail := document.Paths.Find("/v1/webhook-endpoints/{id}")
-	if webhookEndpointDetail.Delete == nil || webhookEndpointDetail.Get == nil || webhookEndpointDetail.Post == nil {
-		t.Fatal("GET, POST, and DELETE /v1/webhook-endpoints/{id} must be documented")
+	if webhookEndpointDetail.Delete == nil || webhookEndpointDetail.Get == nil || webhookEndpointDetail.Post != nil {
+		t.Fatal("GET and DELETE /v1/webhook-endpoints/{id} must be documented without overloading POST")
+	}
+	webhookEndpointTest := document.Paths.Find("/v1/webhook-endpoints/{id}/test")
+	if webhookEndpointTest == nil || webhookEndpointTest.Post == nil {
+		t.Fatal("POST /v1/webhook-endpoints/{id}/test must be documented")
 	}
 	if document.Paths.Find("/v1/webhook-deliveries").Get == nil || document.Paths.Find("/v1/webhook-deliveries/{id}/replay").Post == nil {
 		t.Fatal("webhook delivery listing and replay must be documented")

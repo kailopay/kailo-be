@@ -16,6 +16,8 @@ cp .env.example .env
 Replace every placeholder in `.env`. Set `APP_ENV=production`, use HTTPS for
 `HTTP_ALLOWED_ORIGINS`, `AUTH_SUCCESS_REDIRECT_URL`, and
 `AUTH_EMAIL_LINK_BASE_URL`, and provide real sandbox provider credentials.
+Set `HTTP_TRUSTED_PROXIES` to the reverse-proxy addresses that terminate TLS
+in front of the API; leave it empty when clients connect directly.
 When the Google callback is served from an API subdomain and the frontend is on
 a different subdomain, set `AUTH_COOKIE_DOMAIN` to their shared parent domain,
 such as `.kailopay.com`. Set it empty when both use the same hostname. Set

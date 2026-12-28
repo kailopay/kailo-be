@@ -194,11 +194,22 @@ func TestRecordAssetReceivedQueuesRetirementAtomically(t *testing.T) {
 	payment := usecase.ObservedPayment{TransactionHash: "dep-hash-" + orderID, From: testDestination(1),
 		To: testDestination(9), AssetCode: usecase.KXLMAssetCode, AssetIssuer: "GISSUER", Amount: 40_000_000, Memo: usecase.OfframpDepositMemo(orderID),
 		LedgerAt: now.Add(time.Minute)}
+	under := payment
+	under.Amount = 36_000_000
+	under.TransactionHash = "dep-under-" + orderID
+	if err := repo.RecordAssetReceived(ctx, orderID, under); err == nil {
+		t.Fatal("RecordAssetReceived() accepted a deposit below the quoted amount")
+	}
+	view, _ := repo.Get(ctx, integrationAPIPrincipal(), orderID)
+	if view.Status != entity.OrderStatusAssetPending {
+		t.Fatalf("status after under-deposit = %s, want asset_pending", view.Status)
+	}
+
 	if err := repo.RecordAssetReceived(ctx, orderID, payment); err != nil {
 		t.Fatalf("RecordAssetReceived() error = %v", err)
 	}
 
-	view, _ := repo.Get(ctx, integrationAPIPrincipal(), orderID)
+	view, _ = repo.Get(ctx, integrationAPIPrincipal(), orderID)
 	if view.Status != entity.OrderStatusRetirementProcessing {
 		t.Fatalf("status = %s, want retirement_processing", view.Status)
 	}

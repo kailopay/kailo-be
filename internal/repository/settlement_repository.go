@@ -83,7 +83,7 @@ func (r *SettlementRepository) LeaseOutbox(ctx context.Context, topic, workerID 
 		}
 		leaseUntil := now.Add(duration)
 		if err := tx.Model(&entity.OutboxMessage{}).Where("id = ?", row.ID).Updates(map[string]any{
-			"lease_owner": workerID, "lease_until": leaseUntil, "attempts": gorm.Expr("attempts + 1"),
+			"lease_owner": workerID, "lease_until": leaseUntil,
 		}).Error; err != nil {
 			return fmt.Errorf("leasing outbox message: %w", err)
 		}
@@ -120,7 +120,7 @@ func (r *SettlementRepository) Lease(ctx context.Context, workerID string, now t
 		}
 		leaseUntil := now.Add(duration)
 		if err := tx.Model(&entity.OutboxMessage{}).Where("id = ?", row.ID).Updates(map[string]any{
-			"lease_owner": workerID, "lease_until": leaseUntil, "attempts": gorm.Expr("attempts + 1"),
+			"lease_owner": workerID, "lease_until": leaseUntil,
 		}).Error; err != nil {
 			return fmt.Errorf("leasing settlement outbox message: %w", err)
 		}
@@ -209,6 +209,9 @@ func (r *SettlementRepository) Confirm(ctx context.Context, intentID, hash strin
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", stellar.OrderID).First(&order).Error; err != nil {
 			return err
 		}
+		if order.Status != string(entity.OrderStatusStellarProcessing) {
+			return entity.ErrInvalidOrderState
+		}
 		if reservation.Status == "reserved" {
 			if err := recordConfirmedReserve(tx, order, reservation, intentID, now); err != nil {
 				return err
@@ -222,9 +225,6 @@ func (r *SettlementRepository) Confirm(ctx context.Context, intentID, hash strin
 				Update("reserved_stroops", gorm.Expr("reserved_stroops - ?", reservation.AmountStroops)).Error; err != nil {
 				return err
 			}
-		}
-		if order.Status != string(entity.OrderStatusStellarProcessing) {
-			return entity.ErrInvalidOrderState
 		}
 		if err := tx.Model(&entity.OrderRecord{}).Where("id = ?", order.ID).Updates(map[string]any{
 			"status": entity.OrderStatusCompleted, "version": order.Version + 1, "completed_at": now, "updated_at": now,
@@ -267,27 +267,9 @@ func (r *SettlementRepository) FailPermanent(ctx context.Context, intentID, safe
 		}).Error; err != nil {
 			return err
 		}
-		// Release reserved treasury liquidity so a permanent settlement failure
-		// does not strand funds.
-		var reservation entity.TreasuryReservation
-		resErr := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("order_id = ?", stellar.OrderID).First(&reservation).Error
-		if resErr != nil && !errors.Is(resErr, gorm.ErrRecordNotFound) {
-			return fmt.Errorf("locking treasury reservation: %w", resErr)
-		}
-		if resErr == nil && reservation.Status == "reserved" {
-			if err := recordReleasedReserve(tx, order, reservation, "settlement:failed:"+intentID, now); err != nil {
-				return err
-			}
-			if err := tx.Model(&entity.TreasuryReservation{}).Where("id = ? AND status = ?", reservation.ID, "reserved").Updates(map[string]any{
-				"status": "released", "released_at": now, "updated_at": now,
-			}).Error; err != nil {
-				return fmt.Errorf("releasing treasury reservation: %w", err)
-			}
-			if err := tx.Model(&entity.TreasuryAccount{}).Where("id = ?", reservation.TreasuryID).
-				Update("reserved_stroops", gorm.Expr("reserved_stroops - ?", reservation.AmountStroops)).Error; err != nil {
-				return fmt.Errorf("restoring treasury balance: %w", err)
-			}
-		}
+		// Keep the paid-order reservation held until an operator refunds, retries,
+		// or explicitly releases inventory. Confirmed settlement is the only
+		// automatic consume path.
 		res := tx.Model(&entity.OrderRecord{}).Where("id = ? AND version = ?", order.ID, order.Version).Updates(map[string]any{
 			"status": entity.OrderStatusStellarFailed, "failure_code": "stellar_permanent_failure", "failure_stage": "stellar",
 			"failure_retryable": false, "version": order.Version + 1, "updated_at": now,
@@ -311,10 +293,23 @@ func (r *SettlementRepository) RetryLater(ctx context.Context, intentID string, 
 	if err := r.db.WithContext(ctx).Select("order_id").Where("intent_id = ?", intentID).First(&stellar).Error; err != nil {
 		return err
 	}
-	// Exponential backoff with cap; preserve explicit availableAt as minimum.
 	var msg entity.OutboxMessage
-	_ = r.db.WithContext(ctx).Where("topic = ? AND aggregate_id = ? AND processed_at IS NULL", "stellar.settle_onramp", stellar.OrderID).First(&msg).Error
-	backoff := time.Duration(1<<minInt(msg.Attempts, 6)) * 5 * time.Second
+	if err := r.db.WithContext(ctx).Where("topic = ? AND aggregate_id = ? AND processed_at IS NULL", "stellar.settle_onramp", stellar.OrderID).First(&msg).Error; err != nil {
+		return fmt.Errorf("finding settlement outbox message: %w", err)
+	}
+	return r.RecordOutboxFailure(ctx, msg.ID, availableAt, safeError)
+}
+
+// RecordOutboxFailure records a processing failure, increments the attempt
+// budget, and dead-letters the row when the budget is exhausted. Lease pickup
+// alone does not consume attempts.
+func (r *SettlementRepository) RecordOutboxFailure(ctx context.Context, outboxID string, availableAt time.Time, safeError string) error {
+	var msg entity.OutboxMessage
+	if err := r.db.WithContext(ctx).Where("id = ? AND processed_at IS NULL", outboxID).First(&msg).Error; err != nil {
+		return fmt.Errorf("finding outbox message: %w", err)
+	}
+	attempts := msg.Attempts + 1
+	backoff := time.Duration(1<<minInt(attempts, 6)) * 5 * time.Second
 	if backoff > time.Hour {
 		backoff = time.Hour
 	}
@@ -325,14 +320,74 @@ func (r *SettlementRepository) RetryLater(ctx context.Context, intentID string, 
 	if availableAt.After(candidate) {
 		candidate = availableAt
 	}
-	updates := map[string]any{"available_at": candidate, "lease_owner": nil, "lease_until": nil, "last_error": safeError}
-	// Dead-letter when attempts are exhausted.
-	if msg.Attempts >= r.maxAttempts && r.maxAttempts > 0 {
+	updates := map[string]any{
+		"attempts": attempts, "available_at": candidate, "lease_owner": nil, "lease_until": nil, "last_error": safeError,
+	}
+	exhausted := r.maxAttempts > 0 && attempts >= r.maxAttempts
+	if exhausted {
 		updates["processed_at"] = time.Now().UTC()
 		updates["last_error"] = "dead_letter: " + safeError
 	}
-	return r.db.WithContext(ctx).Model(&entity.OutboxMessage{}).Where("topic = ? AND aggregate_id = ? AND processed_at IS NULL", "stellar.settle_onramp", stellar.OrderID).
-		Updates(updates).Error
+	if err := r.db.WithContext(ctx).Model(&entity.OutboxMessage{}).Where("id = ? AND processed_at IS NULL", outboxID).Updates(updates).Error; err != nil {
+		return err
+	}
+	if exhausted && msg.Topic == "stellar.settle_onramp" {
+		return r.failSettlementAfterDeadLetter(ctx, msg.AggregateID, safeError)
+	}
+	return nil
+}
+
+func (r *SettlementRepository) failSettlementAfterDeadLetter(ctx context.Context, orderID, safeError string) error {
+	var stellar entity.StellarTransaction
+	if err := r.db.WithContext(ctx).Where("order_id = ? AND purpose = ?", orderID, "transfer").First(&stellar).Error; err != nil {
+		return fmt.Errorf("finding settlement intent after dead-letter: %w", err)
+	}
+	var order entity.OrderRecord
+	if err := r.db.WithContext(ctx).Where("id = ?", orderID).First(&order).Error; err != nil {
+		return err
+	}
+	if order.Status != string(entity.OrderStatusStellarProcessing) {
+		return nil
+	}
+	return r.FailPermanent(ctx, stellar.IntentID, "dead_letter: "+safeError)
+}
+
+// RequeueDeadLetter clears a dead-lettered outbox row so an operator can replay it.
+func (r *SettlementRepository) RequeueDeadLetter(ctx context.Context, outboxID string, now time.Time) error {
+	result := r.db.WithContext(ctx).Exec(`
+		UPDATE outbox_messages
+		SET processed_at = NULL, attempts = 0, available_at = ?, lease_owner = NULL, lease_until = NULL, last_error = ?
+		WHERE id = ? AND processed_at IS NOT NULL AND last_error LIKE ?`,
+		now.UTC(), "requeued after dead-letter", outboxID, "dead_letter:%")
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return errors.New("outbox message is not a replayable dead-letter")
+	}
+	return nil
+}
+
+// SweepExhaustedOutbox dead-letters unprocessed rows that already exhausted
+// their attempt budget, including rows left behind by older lease accounting.
+func (r *SettlementRepository) SweepExhaustedOutbox(ctx context.Context, now time.Time) (int, error) {
+	if r.maxAttempts <= 0 {
+		return 0, nil
+	}
+	var rows []entity.OutboxMessage
+	if err := r.db.WithContext(ctx).
+		Where("processed_at IS NULL AND attempts >= ?", r.maxAttempts).
+		Find(&rows).Error; err != nil {
+		return 0, fmt.Errorf("listing exhausted outbox messages: %w", err)
+	}
+	swept := 0
+	for _, row := range rows {
+		if err := r.RecordOutboxFailure(ctx, row.ID, now, "attempt budget exhausted"); err != nil {
+			return swept, err
+		}
+		swept++
+	}
+	return swept, nil
 }
 
 func minInt(a, b int) int {

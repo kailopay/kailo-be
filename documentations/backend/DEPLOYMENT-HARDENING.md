@@ -9,9 +9,14 @@ API. It complements `SECRETS-ROTATION.md` and `STELLAR-OPERATIONS.md`.
   `sslmode=verify-full`. A keyword DSN is accepted only when it contains that
   field; plaintext or `require` fails startup.
 - MinIO TLS is required outside `local` (`MINIO_USE_SSL=true`, CA mounted).
-- The API sets `Strict-Transport-Security` when the request arrives over TLS or
-  with `X-Forwarded-Proto: https`, plus `X-Content-Type-Options: nosniff`,
-  `X-Frame-Options: DENY`, and `Referrer-Policy: no-referrer`.
+- The API sets `Strict-Transport-Security` when the request arrives over TLS, or
+  when `X-Forwarded-Proto: https` is supplied by a proxy listed in
+  `HTTP_TRUSTED_PROXIES`. Untrusted clients cannot force HSTS. The API also
+  sends `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and
+  `Referrer-Policy: no-referrer`.
+- Gin trusts forwarded client IPs only from `HTTP_TRUSTED_PROXIES`. An empty
+  list ignores `X-Forwarded-For` and `X-Real-IP`, so rate limits key on the
+  direct remote address.
 - Production rejects the console email provider and the simulated payout mode.
 - Host-only auth cookies must use the `__Host-` prefix in production. The
   interactive SEP-24 cookie is `HttpOnly`, `Secure` outside local, `SameSite=Strict`,

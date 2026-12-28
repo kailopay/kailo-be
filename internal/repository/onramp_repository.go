@@ -388,13 +388,20 @@ func (r *OnrampRepository) ConfirmPaymentAndEnqueue(ctx context.Context, confirm
 				Updates(map[string]any{"order_reference": order.ID, "matching_result": "late_payment_expired", "processing_status": "processed", "processed_at": now}).Error
 			return nil
 		}
+		if order.Status == string(entity.OrderStatusCreated) && order.FailureCode != nil && *order.FailureCode == "checkout_unknown" {
+			if err := recoverUnknownCheckout(tx, &order, confirmation); err != nil {
+				return err
+			}
+		}
 		if order.Status != string(entity.OrderStatusPaymentPending) {
 			return entity.ErrInvalidOrderState
 		}
 		now := time.Now().UTC()
-		if err := tx.Model(&entity.OrderRecord{}).Where("id = ? AND version = ?", order.ID, order.Version).Updates(map[string]any{
+		confirmUpdates := map[string]any{
 			"status": entity.OrderStatusStellarProcessing, "version": order.Version + 2, "updated_at": now,
-		}).Error; err != nil {
+			"failure_code": nil, "failure_stage": nil, "failure_retryable": nil,
+		}
+		if err := tx.Model(&entity.OrderRecord{}).Where("id = ? AND version = ?", order.ID, order.Version).Updates(confirmUpdates).Error; err != nil {
 			return fmt.Errorf("moving paid order to settlement: %w", err)
 		}
 		if err := appendOrderEvent(tx, order.ID, order.Version+1, "payment.confirmed", order.Status, string(entity.OrderStatusPaymentConfirmed), now); err != nil {
@@ -428,6 +435,54 @@ func (r *OnrampRepository) ConfirmPaymentAndEnqueue(ctx context.Context, confirm
 		return tx.Model(&entity.GatewayEvent{}).Where("provider = ? AND provider_event_id = ?", "xendit", confirmation.EventID).
 			Updates(map[string]any{"order_reference": order.ID, "matching_result": "matched", "processing_status": "processing"}).Error
 	})
+}
+
+// recoverUnknownCheckout backfills a missing checkout row and moves a
+// checkout_unknown order onto the confirmable payment_pending state.
+func recoverUnknownCheckout(tx *gorm.DB, order *entity.OrderRecord, confirmation usecase.PaymentConfirmation) error {
+	providerID := strings.TrimSpace(confirmation.Actual.ProviderID)
+	if providerID == "" {
+		providerID = strings.TrimSpace(confirmation.Expected.ProviderID)
+	}
+	if providerID == "" {
+		return errors.New("verified checkout provider id is required")
+	}
+	now := time.Now().UTC()
+	var checkout entity.PaymentCheckout
+	err := tx.Where("order_id = ? AND provider = ?", order.ID, "xendit").First(&checkout).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		checkoutID, idErr := platform.NewID()
+		if idErr != nil {
+			return idErr
+		}
+		method := string(entity.PaymentMethodXendit)
+		if order.PaymentMethod != nil && strings.TrimSpace(*order.PaymentMethod) != "" {
+			method = *order.PaymentMethod
+		}
+		row := entity.PaymentCheckout{
+			ID: checkoutID, OrderID: order.ID, Provider: "xendit", ProviderCheckoutID: providerID,
+			Method: method, Currency: order.Currency, AmountMinor: order.FiatAmountMinor, Status: "COMPLETED",
+			ExpiresAt: order.ExpiresAt, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := tx.Create(&row).Error; err != nil {
+			return fmt.Errorf("backfilling recovered checkout: %w", err)
+		}
+	} else if err != nil {
+		return fmt.Errorf("loading recovered checkout: %w", err)
+	}
+	if err := tx.Model(&entity.OrderRecord{}).Where("id = ? AND version = ?", order.ID, order.Version).Updates(map[string]any{
+		"status": entity.OrderStatusPaymentPending, "version": order.Version + 1, "updated_at": now,
+		"failure_code": nil, "failure_stage": nil, "failure_retryable": nil,
+	}).Error; err != nil {
+		return fmt.Errorf("moving recovered checkout to payment pending: %w", err)
+	}
+	if err := appendOrderEvent(tx, order.ID, order.Version+1, "checkout.recovered", order.Status, string(entity.OrderStatusPaymentPending), now); err != nil {
+		return err
+	}
+	order.Status = string(entity.OrderStatusPaymentPending)
+	order.Version++
+	order.FailureCode = nil
+	return nil
 }
 
 func (r *OnrampRepository) CompleteCallback(ctx context.Context, eventID, result string) error {

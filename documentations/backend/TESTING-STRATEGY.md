@@ -271,5 +271,5 @@ Flaky external tests are not silently re-run until green; record the failed atte
 - The testnet runbook exercises `cmd/bootstrap`, a native buy, and a failed
   delivery. It asserts the buyer's XLM balance increased, the redemption account
   holds zero KXLM, total KXLM supply is unchanged, and a failed delivery leaves
-  no KXLM at the redemption account while releasing the reservation.
+  no KXLM at the redemption account while the paid-order reservation stays held.
 - Every money-moving check uses Stellar testnet only. No real IDR moves.

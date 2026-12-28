@@ -598,6 +598,15 @@ func TestHTTPConfigValidateAcceptsLocalHTTPOrigin(t *testing.T) {
 	}
 }
 
+func TestHTTPConfigValidateTrustedProxies(t *testing.T) {
+	if err := (HTTPConfig{AllowedOrigins: []string{"http://localhost:3000"}, TrustedProxies: []string{"192.0.2.10", "10.0.0.0/8"}}).Validate("local"); err != nil {
+		t.Fatalf("Validate() error = %v", err)
+	}
+	if err := (HTTPConfig{AllowedOrigins: []string{"http://localhost:3000"}, TrustedProxies: []string{"not-an-ip"}}).Validate("local"); err == nil {
+		t.Fatal("Validate() accepted an invalid trusted proxy")
+	}
+}
+
 func TestProductionRejectsUnsafeTransportAndProviders(t *testing.T) {
 	for _, tt := range []struct {
 		name string

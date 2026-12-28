@@ -205,6 +205,56 @@ func TestRecentPaymentsParsesNativeAndCreditPaymentsWithMemos(t *testing.T) {
 	}
 }
 
+func TestRecentPaymentsAfterPagesWithCursor(t *testing.T) {
+	var seen []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/accounts/GDEPOSIT/payments" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("order") != "asc" {
+			t.Errorf("payments order = %q, want asc", r.URL.Query().Get("order"))
+		}
+		cursor := r.URL.Query().Get("cursor")
+		seen = append(seen, cursor)
+		switch cursor {
+		case "":
+			_, _ = fmt.Fprint(w, `{"_embedded":{"records":[
+				{"paging_token":"tok-1","type":"payment","transaction_hash":"hash-1","from":"GUSER","to":"GDEPOSIT","asset_type":"credit_alphanum4","asset_code":"KXLM","asset_issuer":"GISSUER","amount":"40.0000000","transaction":{"memo":"offorder-1","successful":true,"created_at":"2026-08-24T01:00:00Z"}}
+			]}}`)
+		case "tok-1":
+			_, _ = fmt.Fprint(w, `{"_embedded":{"records":[
+				{"paging_token":"tok-2","type":"payment","transaction_hash":"hash-2","from":"GUSER","to":"GDEPOSIT","asset_type":"credit_alphanum4","asset_code":"KXLM","asset_issuer":"GISSUER","amount":"40.0000000","transaction":{"memo":"offorder-2","successful":true,"created_at":"2026-08-24T01:01:00Z"}}
+			]}}`)
+		default:
+			_, _ = fmt.Fprint(w, `{"_embedded":{"records":[]}}`)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewBalanceReader(server.URL, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, next, err := client.RecentPaymentsAfter(context.Background(), "GDEPOSIT", "", 200)
+	if err != nil {
+		t.Fatalf("RecentPaymentsAfter() error = %v", err)
+	}
+	if len(first) != 1 || first[0].Memo != "offorder-1" || next != "tok-1" {
+		t.Fatalf("first page = %+v next=%q", first, next)
+	}
+	second, next, err := client.RecentPaymentsAfter(context.Background(), "GDEPOSIT", next, 200)
+	if err != nil {
+		t.Fatalf("second RecentPaymentsAfter() error = %v", err)
+	}
+	if len(second) != 1 || second[0].Memo != "offorder-2" || next != "tok-2" {
+		t.Fatalf("second page = %+v next=%q", second, next)
+	}
+	if len(seen) != 2 || seen[0] != "" || seen[1] != "tok-1" {
+		t.Fatalf("cursors = %v, want empty then tok-1", seen)
+	}
+}
+
 func TestBuildUsesCappedHorizonFeeStatistics(t *testing.T) {
 	var rawSeed [32]byte
 	copy(rawSeed[:], []byte("kailopay-fee-stats-test-seed"))

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -611,6 +612,46 @@ func TestSettlementConfirmConsumesReservationAndCompletesOrder(t *testing.T) {
 	}
 }
 
+func TestCheckoutUnknownPaidReconciliationEnqueuesSettlement(t *testing.T) {
+	store := newIntegrationStore(t)
+	ctx := context.Background()
+	orderID := "00000000-0000-4000-8000-0000000000e4"
+	if err := store.onramp.ReserveAndCreate(ctx, testCreateRecord(orderID, entity.PaymentMethodQRIS, 100_000, 40_000_000, time.Now().UTC().Add(5*time.Minute)), 1_000_000_000); err != nil {
+		t.Fatalf("ReserveAndCreate() error = %v", err)
+	}
+	if err := store.onramp.MarkCheckoutUnknown(ctx, orderID, "provider outcome unknown"); err != nil {
+		t.Fatalf("MarkCheckoutUnknown() error = %v", err)
+	}
+	confirmation := usecase.PaymentConfirmation{
+		EventID: "reconcile:" + orderID, EventType: "checkout.reconciled",
+		Expected: usecase.ExpectedPayment{OrderID: orderID, ProviderID: "ps-" + orderID, Amount: 100_000, Currency: "IDR"},
+		Actual:   usecase.PaymentState{ProviderID: "ps-" + orderID, ReferenceID: orderID, Status: "COMPLETED", Currency: "IDR", Amount: 100_000},
+	}
+	if err := store.onramp.ConfirmPaymentAndEnqueue(ctx, confirmation); err != nil {
+		t.Fatalf("ConfirmPaymentAndEnqueue() error = %v", err)
+	}
+	order := loadOrder(t, store.db, orderID)
+	if order.Status != string(entity.OrderStatusStellarProcessing) {
+		t.Fatalf("status = %s, want stellar_processing", order.Status)
+	}
+	if order.FailureCode != nil {
+		t.Fatalf("failure_code = %v, want cleared after recovery", order.FailureCode)
+	}
+	if count := countRows(t, store.db, &entity.PaymentCheckout{}); count != 1 {
+		t.Fatalf("checkout rows = %d, want 1", count)
+	}
+	if count := countRowsForTopic(t, store.db, "stellar.settle_onramp"); count != 1 {
+		t.Fatalf("settlement outbox messages = %d, want 1", count)
+	}
+	var reservation entity.TreasuryReservation
+	if err := store.db.Where("order_id = ?", orderID).First(&reservation).Error; err != nil {
+		t.Fatalf("loading reservation: %v", err)
+	}
+	if reservation.Status != "reserved" {
+		t.Fatalf("reservation status = %s, want reserved until settlement", reservation.Status)
+	}
+}
+
 func TestFailPermanentAppendsEventAndHoldsReservation(t *testing.T) {
 	store := newIntegrationStore(t)
 	ctx := context.Background()
@@ -648,14 +689,99 @@ func TestFailPermanentAppendsEventAndHoldsReservation(t *testing.T) {
 	if err := store.db.Where("order_id = ?", orderID).First(&reservation).Error; err != nil {
 		t.Fatalf("loading reservation: %v", err)
 	}
-	if reservation.Status != "released" {
-		t.Fatalf("reservation status = %s, want released after permanent settlement failure", reservation.Status)
+	if reservation.Status != "reserved" {
+		t.Fatalf("reservation status = %s, want reserved until operator release", reservation.Status)
 	}
 	var treasury entity.TreasuryAccount
 	if err := store.db.Where("network = ? AND public_account = ?", "stellar_testnet", store.onramp.treasuryAccount).First(&treasury).Error; err != nil {
 		t.Fatalf("loading treasury: %v", err)
 	}
-	if treasury.ReservedStroops != 0 {
-		t.Fatalf("treasury reserved stroops = %d, want 0 after release", treasury.ReservedStroops)
+	if treasury.ReservedStroops == 0 {
+		t.Fatal("treasury reserved stroops = 0, want inventory still held after permanent settlement failure")
+	}
+}
+
+func TestSettlementLeaseDoesNotConsumeAttemptsUntilFailure(t *testing.T) {
+	store := newIntegrationStore(t)
+	ctx := context.Background()
+	orderID := "00000000-0000-4000-8000-000000000102"
+	if err := store.onramp.ReserveAndCreate(ctx, testCreateRecord(orderID, entity.PaymentMethodQRIS, 100_000, 40_000_000, time.Now().UTC().Add(5*time.Minute)), 1_000_000_000); err != nil {
+		t.Fatalf("ReserveAndCreate() error = %v", err)
+	}
+	attachTestCheckout(t, store, orderID, entity.PaymentMethodQRIS)
+	if err := store.onramp.ConfirmPaymentAndEnqueue(ctx, usecase.PaymentConfirmation{EventID: "event-lease", EventType: "payment.capture",
+		Expected: usecase.ExpectedPayment{OrderID: orderID, ProviderID: "pr-" + orderID, Amount: 100_000, Currency: "IDR", Channel: "QRIS"}}); err != nil {
+		t.Fatalf("ConfirmPaymentAndEnqueue() error = %v", err)
+	}
+	now := time.Now().UTC()
+	job, err := store.settlement.Lease(ctx, "worker-1", now, time.Second)
+	if err != nil {
+		t.Fatalf("Lease() error = %v", err)
+	}
+	var msg entity.OutboxMessage
+	if err := store.db.Where("id = ?", job.OutboxID).First(&msg).Error; err != nil {
+		t.Fatalf("loading leased outbox: %v", err)
+	}
+	if msg.Attempts != 0 {
+		t.Fatalf("attempts after lease = %d, want 0", msg.Attempts)
+	}
+	if err := store.settlement.RetryLater(ctx, job.IntentID, now.Add(time.Second), "transient horizon error"); err != nil {
+		t.Fatalf("RetryLater() error = %v", err)
+	}
+	if err := store.db.Where("id = ?", job.OutboxID).First(&msg).Error; err != nil {
+		t.Fatalf("reloading outbox: %v", err)
+	}
+	if msg.Attempts != 1 || msg.ProcessedAt != nil {
+		t.Fatalf("after transient failure attempts=%d processed=%v, want 1 and unprocessed", msg.Attempts, msg.ProcessedAt)
+	}
+}
+
+func TestSettlementDeadLetterMovesOrderToStellarFailedAndHoldsReservation(t *testing.T) {
+	store := newIntegrationStore(t)
+	ctx := context.Background()
+	store.settlement = NewSettlementRepository(store.db, 2)
+	orderID := "00000000-0000-4000-8000-000000000103"
+	if err := store.onramp.ReserveAndCreate(ctx, testCreateRecord(orderID, entity.PaymentMethodQRIS, 100_000, 40_000_000, time.Now().UTC().Add(5*time.Minute)), 1_000_000_000); err != nil {
+		t.Fatalf("ReserveAndCreate() error = %v", err)
+	}
+	attachTestCheckout(t, store, orderID, entity.PaymentMethodQRIS)
+	if err := store.onramp.ConfirmPaymentAndEnqueue(ctx, usecase.PaymentConfirmation{EventID: "event-dead", EventType: "payment.capture",
+		Expected: usecase.ExpectedPayment{OrderID: orderID, ProviderID: "pr-" + orderID, Amount: 100_000, Currency: "IDR", Channel: "QRIS"}}); err != nil {
+		t.Fatalf("ConfirmPaymentAndEnqueue() error = %v", err)
+	}
+	intentID := "stellar-onramp-" + orderID
+	now := time.Now().UTC()
+	for i := 0; i < 2; i++ {
+		if err := store.settlement.RetryLater(ctx, intentID, now, "horizon unavailable"); err != nil {
+			t.Fatalf("RetryLater() attempt %d error = %v", i+1, err)
+		}
+	}
+	order := loadOrder(t, store.db, orderID)
+	if order.Status != string(entity.OrderStatusStellarFailed) {
+		t.Fatalf("status = %s, want stellar_failed after settlement dead-letter", order.Status)
+	}
+	var reservation entity.TreasuryReservation
+	if err := store.db.Where("order_id = ?", orderID).First(&reservation).Error; err != nil {
+		t.Fatalf("loading reservation: %v", err)
+	}
+	if reservation.Status != "reserved" {
+		t.Fatalf("reservation status = %s, want reserved", reservation.Status)
+	}
+	var msg entity.OutboxMessage
+	if err := store.db.Where("topic = ? AND aggregate_id = ?", "stellar.settle_onramp", orderID).First(&msg).Error; err != nil {
+		t.Fatalf("loading outbox: %v", err)
+	}
+	if msg.ProcessedAt == nil || msg.LastError == nil || !strings.HasPrefix(*msg.LastError, "dead_letter:") {
+		t.Fatalf("outbox = %+v, want dead-lettered row", msg)
+	}
+	if err := store.settlement.RequeueDeadLetter(ctx, msg.ID, now); err != nil {
+		t.Fatalf("RequeueDeadLetter() error = %v", err)
+	}
+	var requeued entity.OutboxMessage
+	if err := store.db.Where("id = ?", msg.ID).First(&requeued).Error; err != nil {
+		t.Fatalf("reloading requeued outbox: %v", err)
+	}
+	if requeued.ProcessedAt != nil || requeued.Attempts != 0 {
+		t.Fatalf("requeued outbox processed=%v attempts=%d", requeued.ProcessedAt, requeued.Attempts)
 	}
 }

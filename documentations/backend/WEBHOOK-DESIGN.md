@@ -75,14 +75,18 @@ Content-Type: application/json
 Canonical signed bytes:
 
 ```text
-<timestamp>.<exact_raw_request_body>
+<timestamp>.<event_id>.<exact_raw_request_body>
 ```
+
+`timestamp` is the Unix seconds value from `KailoPay-Timestamp`. `event_id` is
+the exact `KailoPay-Event-Id` header. The payload is the raw request body
+bytes, not re-serialized JSON.
 
 Consumer verification:
 
 1. Read raw body bytes.
 2. Reject timestamps outside documented tolerance.
-3. Compute HMAC-SHA256 with endpoint secret.
+3. Compute HMAC-SHA256 over `timestamp.event_id.payload` with the endpoint secret.
 4. Constant-time compare against an allowed `v1` signature.
 5. Deduplicate by event ID.
 6. Return `2xx` quickly, then process asynchronously.

@@ -204,8 +204,11 @@ For an authenticated callback:
 8. Return `200` without performing Stellar I/O.
 
 Missing/invalid tokens return `401` and cannot mutate database state. A valid
-but mismatched callback is retained as safe diagnostic evidence and cannot
-confirm payment. A late paid event remains held for manual sandbox resolution.
+but unmatched callback, including a callback that arrives before the checkout
+row exists, leaves the receipt unprocessed and returns `503` so the provider
+retries. A valid but mismatched callback is retained as safe diagnostic
+evidence and cannot confirm payment. A late paid event remains held for manual
+sandbox resolution.
 
 ## 9. Settlement worker
 

@@ -138,7 +138,9 @@ minimum so settlement is never blocked by fee pricing. The value is cached for
    envelope. A stale signed envelope is never resubmitted.
 4. Timeouts and 5xx responses are `unknown`: the worker reconciles by the stored
    hash with Horizon before any retry, preventing double issuance.
-5. Permanent failures release the treasury reservation (ticket 04).
+5. Permanent failures move the paid order to `stellar_failed` and keep the
+   treasury reservation held until an operator refunds, retries, or explicitly
+   releases inventory after checking the network.
 
 ## Incident checklist
 

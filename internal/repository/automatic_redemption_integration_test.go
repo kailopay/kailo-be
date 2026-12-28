@@ -100,7 +100,7 @@ func TestNativeDeliveryReservesFullAmountAndConsumesLedgerOnConfirm(t *testing.T
 	}
 }
 
-func TestNativeDeliveryFailureReleasesReservationAndLedger(t *testing.T) {
+func TestNativeDeliveryFailureHoldsReservationAndLedger(t *testing.T) {
 	store := newIntegrationStore(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -132,8 +132,15 @@ func TestNativeDeliveryFailureReleasesReservationAndLedger(t *testing.T) {
 	}
 	treasury := reserveTreasury(t, store.db)
 	position := loadReservePosition(t, store.db, treasury.ID)
-	if position.Balance != 1_000_000_000 || position.Pending != 0 || position.Outstanding != 0 {
-		t.Fatalf("released position = %+v", position)
+	if position.Balance != 1_000_000_000 || position.Pending != 40_000_000+10_000 || position.Outstanding != 0 {
+		t.Fatalf("held position = %+v", position)
+	}
+	var reservation entity.TreasuryReservation
+	if err := store.db.Where("order_id = ?", orderID).First(&reservation).Error; err != nil {
+		t.Fatalf("loading reservation: %v", err)
+	}
+	if reservation.Status != "reserved" {
+		t.Fatalf("reservation status = %q, want reserved", reservation.Status)
 	}
 }
 

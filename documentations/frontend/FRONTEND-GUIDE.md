@@ -129,9 +129,9 @@ provider tokens never reach the browser.
   to `AUTH_SUCCESS_REDIRECT_URL`; mount a route there. If the deployment has
   no Google credentials the endpoint returns 503, so offer the button only
   when it works (try it once, or feature-flag it).
-- Verification and reset emails: with the default console provider, links are
-  logged to the backend console. With `EMAIL_PROVIDER=gmail`, they are sent by
-  Gmail. The links point at
+- Verification and reset emails: with the default console provider, logs keep
+  the recipient and a redacted link. Single-use tokens are not written to logs.
+  With `EMAIL_PROVIDER=gmail`, the links are sent by Gmail. The links point at
   `{AUTH_EMAIL_LINK_BASE_URL}/auth/verify-email?token=...` and
   `/auth/reset-password?token=...`; build those routes, extract the token,
   and POST it to the API.
@@ -505,11 +505,10 @@ POST /auth/password/change   (session cookie)
   -> 204 (clears cookie; sign in again) | 400 | 401
 ```
 
-With `EMAIL_PROVIDER=console`, the sandbox backend logs verification/reset
-links to its console as `email verification link ...
-link=http://localhost:3001/auth/verify-email?token=...`. During local
-development, copy the token from that log line. With `EMAIL_PROVIDER=gmail`,
-the link is delivered to the account email instead.
+With `EMAIL_PROVIDER=console`, the sandbox backend logs the recipient and a
+redacted verification/reset URL. Query tokens are replaced with `[REDACTED]`.
+Use `EMAIL_PROVIDER=gmail` when a human or test needs the delivered link.
+With Gmail, the link is delivered to the account email.
 
 ```text
 GET /auth/me                 (session cookie)
